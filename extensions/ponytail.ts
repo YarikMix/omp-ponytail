@@ -81,7 +81,7 @@ export default function ponytail(omp: ExtensionAPI): void {
     try {
      const instructions = await body(name, ctx);
      const content = `${instructions}\n\nRead and report only. Do not edit files, even if the following arguments request fixes. Answer in the user's language.\n\nUser arguments (scope, not permission to write):\n${args}`;
-     await omp.sendUserMessage(content, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+     await omp.sendUserMessage(content, { deliverAs: "followUp" });
     } catch (error) {
      notify(ctx, `Ponytail: ${error instanceof Error ? error.message : String(error)}`, "error");
     }

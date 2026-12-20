@@ -286,6 +286,7 @@ test("simultaneous sessions and selected legacy branches never share mode", asyn
  const { entries } = (await damaged.command("get_entries")).data! as { entries: { id: string; customType?: string; data?: { mode: string } }[] };
  const off = entries.find(e => e.customType === "ponytail-mode" && e.data?.mode === "off")!.id;
  for (const mode of ["lite", "ultra"]) {
+  await damaged.command("navigate_tree", { entryId: off });
   await damaged.prompt(`/fixture-entry ${JSON.stringify({ mode })}`);
   const leaf = ((await damaged.command("get_entries")).data!.entries as { id: string }[]).at(-1)!.id;
   await damaged.command("navigate_tree", { entryId: off }); await checkPrompt(damaged, false);

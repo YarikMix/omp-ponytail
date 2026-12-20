@@ -11,7 +11,7 @@ type Delivery = { deliverAs: "followUp" } | undefined;
 type Command = { handler: (args: string, ctx: unknown) => Promise<void>; getArgumentCompletions: (prefix: string) => { value: string }[] };
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
-async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean; mode?: "rpc" | "print" } = {}) {
+async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean; mode?: "rpc" | "print"; prepareDelivery?: () => Promise<void> } = {}) {
  let base = root;
  if (options.isolated) {
   const dir = await mkdtemp(join(tmpdir(), "omp-ponytail-"));
@@ -41,7 +41,7 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
   on(name: string, handler: Function) { events.set(name, handler); },
   registerCommand(name: string, command: Command) { commands.set(name, command); },
   appendEntry(customType: string, data: unknown) { const entry = { type: "custom", customType, data }; history.push(entry); branch = [...branch, entry]; },
-  async sendUserMessage(content: string, options?: Delivery) { attempts++; if (rejected) throw new Error("delivery refused"); messages.push({ content, options }); },
+  async sendUserMessage(content: string, delivery?: Delivery) { attempts++; if (rejected) throw new Error("delivery refused"); await options.prepareDelivery?.(); messages.push({ content, options: delivery }); },
  };
  // Изолированная копия расширения выбирается во время выполнения теста.
  const module = await import(new URL("extensions/ponytail.ts", base).href);
@@ -142,10 +142,27 @@ for (const name of names.slice(1)) for (const idle of [true, false]) for (const 
   const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
   expect(content).toContain(body); expect(content.split(args)).toHaveLength(2);
   expect(content).not.toContain("description:"); expect(content).not.toContain(`/skill:${name}`);
-  expect(options).toEqual(idle ? undefined : { deliverAs: "followUp" });
+  expect(options).toEqual({ deliverAs: "followUp" });
   expect(await h.prompt()).toHaveLength(enabled ? 2 : 1); expect(h.history).toEqual([]);
  });
 }
+
+test("a report prepared while idle remains a follow-up when another turn starts", async () => {
+ const preparing = Promise.withResolvers<void>();
+ const release = Promise.withResolvers<void>();
+ const h = await host({ prepareDelivery: async () => { preparing.resolve(); await release.promise; } });
+ await h.event("session_start");
+ expect(h.ctx.isIdle()).toBe(true);
+ const pending = h.command("RACE_SCOPE", "ponytail-review");
+ await preparing.promise;
+ h.ctx.isIdle = () => false;
+ release.resolve();
+ await pending;
+ expect(h.messages).toHaveLength(1);
+ expect(h.messages[0].options).toEqual({ deliverAs: "followUp" });
+ expect(h.messages[0].content).toContain("RACE_SCOPE");
+ expect(h.attempts()).toBe(1);
+});
 
 test("rejected delivery is surfaced without a second attempt", async () => {
  const h = await host(); await h.event("session_start"); h.reject();
