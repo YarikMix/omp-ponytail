@@ -1,0 +1,22 @@
+{
+  "name": "@yarikmix/omp-ponytail",
+  "version": "5.4.0-omp.1",
+  "private": true,
+  "type": "module",
+  "description": "Native OMP Ponytail: the smallest complete change",
+  "license": "MIT",
+  "files": [
+    "extensions/",
+    "skills/",
+    "LICENSE",
+    "README.md"
+  ],
+  "omp": {
+    "extensions": [
+      "./extensions/ponytail.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}
