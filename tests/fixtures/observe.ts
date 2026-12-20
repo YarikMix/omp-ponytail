@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, watch } from "node:fs";
 import { AssistantMessageEventStream, type AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { scopeFor, confirmedChildren } from "../../extensions/agents";
 
 // Транспорт заменяет только внешний провайдер, а не загрузчик и инструменты OMP.
 export default function observe(omp: ExtensionAPI) {
@@ -10,13 +11,20 @@ export default function observe(omp: ExtensionAPI) {
   calls: omp.zod.array(omp.zod.object({ name: omp.zod.string(), arguments: omp.zod.record(omp.zod.string(), omp.zod.unknown()) })).optional(),
  });
  omp.on("session_start", (_event, ctx) => {
-  record({ type: "session", sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, skills: ctx.skills.map(s => s.name) });
+  if (ctx.agent.id === process.env.PONYTAIL_SILENT_AGENT) return;
+  record({ type: "session", sessionId: ctx.sessionManager.getSessionId(), header: ctx.sessionManager.getHeader(), sessionFile: ctx.sessionManager.getSessionFile(), scope: scopeFor(ctx), agent: ctx.agent, skills: ctx.skills.map(s => s.name) });
  });
  omp.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, "FOREIGN_EXTENSION_SENTINEL"] }));
  omp.on("context", (event, ctx) => {
-  record({ type: "context", sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, messages: event.messages, systemPrompt: ctx.getSystemPrompt(), skills: ctx.skills.map(s => s.name) });
+  if (ctx.agent.id === process.env.PONYTAIL_SILENT_AGENT) return;
+  record({ type: "context", sessionId: ctx.sessionManager.getSessionId(), scope: scopeFor(ctx), agent: ctx.agent, messages: event.messages, systemPrompt: ctx.getSystemPrompt(), skills: ctx.skills.map(s => s.name) });
  });
- omp.on("tool_call", (event, ctx) => { record({ type: "tool", agent: ctx.agent, name: event.toolName, input: event.input }); });
+ omp.on("tool_call", (event, ctx) => { if (ctx.agent.id !== process.env.PONYTAIL_SILENT_AGENT) record({ type: "tool", agent: ctx.agent, name: event.toolName, input: event.input }); });
+ omp.on("tool_result", (event, ctx) => {
+  if (ctx.agent.id === process.env.PONYTAIL_SILENT_AGENT) return;
+  const launches = confirmedChildren(event, ctx);
+  record({ type: "tool-result", agent: ctx.agent, name: event.toolName, details: event.details, isError: event.isError, launches, launchCoverage: launches.complete });
+ });
  // Старые и повреждённые данные создаём штатной записью, не подменяя чтение истории.
  omp.registerCommand("fixture-entry", { handler(args) { omp.appendEntry("ponytail-mode", JSON.parse(args)); } });
  omp.registerProvider("ponytail-fixture", {

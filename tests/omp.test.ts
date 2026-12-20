@@ -9,6 +9,8 @@ type Frame = { type: string; id?: string; success?: boolean; error?: string; met
 const root = fileURLToPath(new URL("../", import.meta.url));
 const omp = process.env.OMP_BIN ? resolve(process.env.OMP_BIN) : Bun.which("omp");
 const superpowers = resolve(process.env.SUPERPOWERS_DIR ?? join(homedir(), ".omp/plugins/node_modules/@yarikmix/omp-superpowers"));
+const devHost = process.env.PONYTAIL_TEST_HOST === "dev";
+if (process.env.PONYTAIL_TEST_HOST && !devHost) throw new Error("Unknown PONYTAIL_TEST_HOST");
 const names = ["ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-help"];
 const temporary: string[] = [];
 const clients: Client[] = [];
@@ -102,11 +104,11 @@ async function profile(withSuperpowers = false, withPackage = false) {
  const observations = join(dir, "observations.jsonl"); await writeFile(observations, "");
  const env = { HOME: home, PATH: `${dirname(omp ?? "/missing/omp")}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, PI_CONFIG_DIR: config, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: dir, PONYTAIL_OBSERVATIONS: observations, NO_COLOR: "1", TERM: "dumb" };
  const p = { home, cwd, env, observations };
- expect((await run(p, ["--version"])).trim()).toBe("omp/19.8.4");
- await writeFile(join(agent, "config.yml"), "offline: true\nmodelRoles:\n  default: ponytail-fixture/scripted\n  task: ponytail-fixture/scripted\n  slow: ponytail-fixture/scripted\nadvisor:\n  enabled: false\ntask:\n  prewalk: false\n");
+ expect((await run(p, ["--version"])).trim()).toBe(devHost ? "omp/19.8.6" : "omp/19.8.4");
+ await writeFile(join(agent, "config.yml"), "offline: true\nmodelRoles:\n  default: ponytail-fixture/scripted\n  task: ponytail-fixture/scripted\n  slow: ponytail-fixture/scripted\nadvisor:\n  enabled: false\ntask:\n  prewalk: false\n  batch: true\n");
  if (withSuperpowers) {
   const manifest = JSON.parse(await readFile(join(superpowers, "package.json"), "utf8"));
-  expect(manifest.version).toBe("7.1.0-omp.3");
+  expect(manifest.version).toBe(devHost ? "7.1.0-omp.4" : "7.1.0-omp.3");
   await run(p, ["plugin", "link", superpowers]);
  }
  if (withPackage) await run(p, ["plugin", "link", root]);
@@ -224,7 +226,7 @@ test("standalone commands deliver bodies once, queue without abort, and preserve
  expect(c.frames.some(f => f.method === "notify" && JSON.stringify(f).includes("Ponytail: off"))).toBe(true);
 }, 60000);
 
-test("installed Superpowers loads five unmodified roles through the real task tool", async () => {
+test("SDD installed Superpowers loads five unmodified roles through the real task tool", async () => {
  const p = await profile(true, true); const c = await launch(p);
  await c.prompt("/ponytail off"); await checkPrompt(c, false);
  const roles = ["sdd-implementer", "sdd-escalation-implementer", "sdd-reviewer", "sdd-final-reviewer", "sdd-rereviewer"];
@@ -275,7 +277,90 @@ test("installed Superpowers loads five unmodified roles through the real task to
  expect(restoredRequests.length).toBeGreaterThan(0);
  expect(restoredRequests.every(o => ruleCount(o.context.systemPrompt) === 0)).toBe(true);
  await checkPrompt(resumed, false);
+ const sessions = observed.filter(o => o.type === "session");
+ const parent = sessions.find(o => o.agent.kind === "main")!;
+ const results = observed.filter(o => o.type === "tool-result" && o.name === "task");
+ expect(results).toHaveLength(5);
+ expect(results.every(o => o.launchCoverage)).toBe(true);
+ const resumedSessions = (await observations(p)).slice(resumeStart).filter(o => o.type === "session");
+ const resumedParent = resumedSessions.find(o => o.agent.kind === "main") ?? (await observations(p)).filter(o => o.type === "session" && o.agent.kind === "main").at(-1)!;
+ const resumedChild = resumedSessions.find(o => o.agent.id === implementer.agent.id)!;
+ expect(resumedChild, "cold-restored child identity").toBeDefined();
+ expect(resumedChild.scope.sessionId).toBe(resumedParent.scope.sessionId);
+ expect(resumedChild.scope.agentId).toBe(sessions.find(o => o.agent.id === implementer.agent.id)!.scope.agentId);
+ expect(resumedChild.scope.runId).not.toBe(parent.scope.runId);
+ expect(parent.scope?.sessionId).toBeDefined();
+ for (const child of sessions.filter(o => o.agent.kind === "sub")) {
+  expect(child.header.parentSession).toBe(parent.sessionFile);
+  expect(child.header.forkTrigger).toBe("task");
+  expect(child.scope?.sessionId).toBe(parent.scope.sessionId);
+  expect(child.scope.runId).toBe(parent.scope.runId);
+  expect(child.scope?.parent).toEqual({ sessionId: parent.scope.sessionId, agentId: parent.scope.agentId });
+  expect(results.flatMap(o => o.launches ?? []).some((launch: { scope: { agentId: string } }) => launch.scope.agentId === child.scope?.agentId)).toBe(true);
+ }
 }, 60000);
+
+test("SDD native batch registrations keep same-role peers and reject a batch before start", async () => {
+ const p = await profile(true, true);
+ const a = await launch(p); const b = await launch(p);
+ const task = 'FIXTURE {"calls":[{"name":"yield","arguments":{"error":"Synthetic probe only"}}]}';
+ const tasks = ["TwinA", "TwinB"].map(name => ({ name, agent: "sdd-implementer", task, solutionSpace: "Observe only; no project work." }));
+ for (const c of [a, b]) {
+  const start = c.frames.length;
+  await c.prompt(`FIXTURE ${JSON.stringify({ calls: [{ name: "task", arguments: { context: "Synthetic local batch", tasks } }] })}`);
+  await c.wait(f => f.type === "session_settled", start);
+ }
+ const observed = await observations(p);
+ const parents = observed.filter(o => o.type === "session" && o.agent.kind === "main");
+ const batches = observed.filter(o => o.type === "tool-result" && o.name === "task");
+ expect(batches).toHaveLength(2);
+ expect(parents).toHaveLength(2);
+ expect(parents[0].scope.sessionId).not.toBe(parents[1].scope.sessionId);
+ for (const batch of batches) {
+  expect(batch.details.async, JSON.stringify(batch)).toBeDefined();
+  expect(batch.details.async.jobIds).toHaveLength(2);
+  expect(batch.launchCoverage).toBe(true);
+  expect(batch.launches).toHaveLength(2);
+  const children = observed.filter(o => o.type === "session" && o.header.parentSession === parents.find(parent => parent.scope.sessionId === batch.launches[0].scope.sessionId)!.sessionFile);
+  expect(children).toHaveLength(2);
+  expect(new Set(children.map(child => child.scope.agentId)).size).toBe(2);
+  expect(batch.launches.map((launch: { scope: { agentId: string } }) => launch.scope.agentId).sort()).toEqual(children.map(child => child.scope.agentId).sort());
+ }
+ const before = (await observations(p)).length;
+ await a.prompt(`FIXTURE ${JSON.stringify({ calls: [{ name: "task", arguments: { context: "Synthetic rejection", tasks: [...tasks, { name: "Rejected", agent: "missing-synthetic-role", task, solutionSpace: "Observe only." }] } }] })}`);
+ const rejected = (await observations(p)).slice(before);
+ expect(rejected.filter(o => o.type === "session" && o.agent.kind === "sub")).toEqual([]);
+ const result = rejected.find(o => o.type === "tool-result" && o.name === "task")!;
+ expect(result).toBeDefined();
+ expect(result.launches).toEqual([]);
+ expect(result.isError).toBe(true);
+ expect(result.details?.results).toEqual([]);
+ expect(result.launchCoverage).toBe(true);
+ const previous = parents[0].scope;
+ const reloadStart = (await observations(p)).length;
+ await a.prompt("/reload");
+ await a.prompt("Observe identity after reload");
+ const reloaded = (await observations(p)).slice(reloadStart).find(o => o.type === "context" && o.agent.kind === "main");
+ expect(reloaded, "fresh context after reload").toBeDefined();
+ expect(reloaded.scope).toEqual(previous);
+}, 60000);
+
+test("SDD native accepted launch survives a silent child observer", async () => {
+ const p = await profile(true, true);
+ Object.assign(p.env, { PONYTAIL_SILENT_AGENT: "Silent" });
+ const c = await launch(p);
+ await c.command("set_subagent_subscription", { level: "events" });
+ const start = c.frames.length;
+ await c.prompt(`FIXTURE ${JSON.stringify({ calls: [{ name: "task", arguments: { name: "Silent", agent: "sdd-implementer", task: 'FIXTURE {"calls":[{"name":"yield","arguments":{"error":"Synthetic silence"}}]}', solutionSpace: "Observe only." } }] })}`);
+ await c.wait(f => f.type === "session_settled", start);
+ const observed = await observations(p);
+ expect(observed.filter(o => o.agent?.id === "Silent")).toEqual([]);
+ expect(c.frames.slice(start).some(f => f.type === "subagent_event" && f.payload?.id === "Silent" && f.payload.event?.type === "turn_start")).toBe(true);
+ const result = observed.find(o => o.type === "tool-result" && o.name === "task")!;
+ expect(result.launchCoverage).toBe(true);
+ expect(result.launches).toHaveLength(1);
+ expect(result.launches[0].scope.role).toBe("sdd-implementer");
+}, 30000);
 
 test("simultaneous sessions and selected legacy branches never share mode", async () => {
  const p = await profile(false, true); const a = await launch(p); const b = await launch(p);
