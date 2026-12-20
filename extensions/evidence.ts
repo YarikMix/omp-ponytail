@@ -66,7 +66,16 @@ function completeInput(input: unknown): boolean {
 			if (typeof item.content !== "string" && !Array.isArray(item.content)) return false;
 		} else {
 			if ("role" in item) return false;
-			if (item.type !== "function_call" && item.type !== "function_call_output" && item.type !== "reasoning") return false;
+			if (item.type === "function_call") {
+				if (typeof item.call_id !== "string" || typeof item.name !== "string" || typeof item.arguments !== "string") return false;
+			} else if (item.type === "function_call_output") {
+				if (typeof item.call_id !== "string" || typeof item.output !== "string") return false;
+			} else if (item.type === "reasoning") {
+				if (typeof item.id !== "string" || !Array.isArray(item.summary)) return false;
+				for (const part of item.summary) {
+					if (typeof part !== "object" || part === null || Array.isArray(part) || part.type !== "summary_text" || typeof part.text !== "string") return false;
+				}
+			} else return false;
 		}
 	}
 	return true;

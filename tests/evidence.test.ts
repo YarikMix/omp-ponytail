@@ -83,6 +83,38 @@ describe("full system evidence", () => {
 	});
 
 	test.each([
+		{ type: "function_call" },
+		{ type: "function_call", name: "synthetic", arguments: "{}" },
+		{ type: "function_call", call_id: "synthetic", arguments: "{}" },
+		{ type: "function_call", call_id: "synthetic", name: "synthetic" },
+		{ type: "function_call", call_id: 1, name: "synthetic", arguments: "{}" },
+		{ type: "function_call", call_id: "synthetic", name: null, arguments: "{}" },
+		{ type: "function_call", call_id: "synthetic", name: "synthetic", arguments: {} },
+		{ type: "function_call_output" },
+		{ type: "function_call_output", output: "" },
+		{ type: "function_call_output", call_id: "synthetic" },
+		{ type: "function_call_output", call_id: 1, output: "" },
+		{ type: "function_call_output", call_id: "synthetic", output: null },
+		{ type: "reasoning" },
+		{ type: "reasoning", id: "synthetic" },
+		{ type: "reasoning", summary: [] },
+		{ type: "reasoning", id: "synthetic", summary: [{ type: "summary_text" }] },
+	])("invalidates success on a truncated Responses continuation: %p", item => {
+		const result = inspectPayload({ model: "synthetic", instructions: rules, input: [item] }, rules);
+		expect(result).toEqual(unknown("incomplete-payload"));
+		const summary = summarize([success, { stage: "request", atMs: now, mode: "full", result }], now);
+		expect(summary.current.status).toBe("unknown");
+		expect(summary.lastSuccessfulRequest?.atMs).toBe(now - 5);
+	});
+
+	test("accepts a complete reasoning continuation and an empty tool output", () => {
+		expect(inspectPayload({ model: "synthetic", instructions: rules, input: [
+			{ type: "reasoning", id: "synthetic", summary: [{ type: "summary_text", text: rules }] },
+			{ type: "function_call_output", call_id: "synthetic", output: "" },
+		] }, rules)).toEqual(known(1));
+	});
+
+	test.each([
 		{ model: "synthetic", instructions: rules, input: [{ type: "alien" }] },
 		{ model: "synthetic", instructions: rules, input: [{ type: "item_reference", id: "synthetic" }] },
 		{ model: "synthetic", instructions: rules, input: [{ type: "message", role: "alien", content: rules }] },
