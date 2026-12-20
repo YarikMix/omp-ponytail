@@ -1,0 +1,64 @@
+import { appendFileSync, existsSync, watch } from "node:fs";
+import { AssistantMessageEventStream, type AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+// Транспорт заменяет только внешний провайдер, а не загрузчик и инструменты OMP.
+export default function observe(omp: ExtensionAPI) {
+ const record = (value: unknown) => appendFileSync(process.env.PONYTAIL_OBSERVATIONS!, `${JSON.stringify(value)}\n`);
+ const scriptSchema = omp.zod.object({
+  hold: omp.zod.boolean().optional(),
+  calls: omp.zod.array(omp.zod.object({ name: omp.zod.string(), arguments: omp.zod.record(omp.zod.string(), omp.zod.unknown()) })).optional(),
+ });
+ omp.on("session_start", (_event, ctx) => {
+  record({ type: "session", sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, skills: ctx.skills.map(s => s.name) });
+ });
+ omp.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, "FOREIGN_EXTENSION_SENTINEL"] }));
+ omp.on("context", (event, ctx) => {
+  record({ type: "context", sessionId: ctx.sessionManager.getSessionId(), agent: ctx.agent, messages: event.messages, systemPrompt: ctx.getSystemPrompt(), skills: ctx.skills.map(s => s.name) });
+ });
+ omp.on("tool_call", (event, ctx) => { record({ type: "tool", agent: ctx.agent, name: event.toolName, input: event.input }); });
+ // Старые и повреждённые данные создаём штатной записью, не подменяя чтение истории.
+ omp.registerCommand("fixture-entry", { handler(args) { omp.appendEntry("ponytail-mode", JSON.parse(args)); } });
+ omp.registerProvider("ponytail-fixture", {
+  baseUrl: "http://127.0.0.1:1", apiKey: "local-fixture-not-a-credential", api: "ponytail-fixture-api",
+  models: [{ id: "scripted", name: "Scripted local transport", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 4096 }],
+  streamSimple(model, context, options) {
+   const stream = new AssistantMessageEventStream();
+   record({ type: "request", sessionId: options?.sessionId, context });
+   void (async () => {
+    const last = context.messages.at(-1);
+    const text = typeof last?.content === "string" ? last.content : last?.content?.filter(p => p.type === "text").map(p => p.text).join("\n") ?? "";
+    const directive = last?.role === "user" ? /(?:^|\n)FIXTURE (\{[^\n]*\})/.exec(text)?.[1] : undefined;
+    const script = scriptSchema.parse(directive ? JSON.parse(directive) : {});
+    if (script.hold) {
+     const gate = `${process.env.PONYTAIL_OBSERVATIONS}.release`;
+     const { promise, resolve } = Promise.withResolvers<void>();
+     const watcher = watch(gate.slice(0, gate.lastIndexOf("/")), () => { if (existsSync(gate)) resolve(); });
+     const release = () => resolve();
+     options?.signal?.addEventListener("abort", release, { once: true });
+     if (existsSync(gate)) resolve();
+     try { await promise; }
+     finally { watcher.close(); options?.signal?.removeEventListener("abort", release); }
+    }
+    const content: AssistantMessage["content"] = script.calls?.map((call, i) => ({ type: "toolCall" as const, id: `fixture-${Date.now()}-${i}`, name: call.name, arguments: call.arguments })) ?? [{ type: "text", text: "Local fixture completed" }];
+    const message: AssistantMessage = { role: "assistant", content, api: model.api, provider: model.provider, model: model.id, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: options?.signal?.aborted ? "aborted" : script.calls ? "toolUse" : "stop", timestamp: Date.now() };
+    stream.push({ type: "start", partial: { ...message, content: [] } });
+    for (const [contentIndex, block] of content.entries()) {
+     const partial = { ...message, content: content.slice(0, contentIndex + 1) };
+     if (block.type === "toolCall") {
+      stream.push({ type: "toolcall_start", contentIndex, partial });
+      stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(block.arguments), partial });
+      stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial });
+     } else if (block.type === "text") {
+      stream.push({ type: "text_start", contentIndex, partial });
+      stream.push({ type: "text_delta", contentIndex, delta: block.text, partial });
+      stream.push({ type: "text_end", contentIndex, content: block.text, partial });
+     }
+    }
+    stream.push({ type: "done", reason: message.stopReason, message });
+    stream.end(message);
+   })().catch(error => stream.fail(error));
+   return stream;
+  },
+ });
+}
