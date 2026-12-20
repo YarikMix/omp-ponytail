@@ -63,7 +63,7 @@ describe("isEnabled", () => {
 
 describe("parseCommand", () => {
 	test.each([
-		["on", "on"], ["off", "off"], ["status", "status"],
+		["on", "on"], ["off", "off"], ["status", "status"], ["doctor", "doctor"],
 		[" \ton\n", "on"], ["\noff\t ", "off"], [" status ", "status"],
 		["", "status"], [" \t\n", "status"],
 	] as const)("parses %p as %s", (input, expected) => {

@@ -8,6 +8,7 @@ export default function observe(omp: ExtensionAPI) {
  const record = (value: unknown) => appendFileSync(process.env.PONYTAIL_OBSERVATIONS!, `${JSON.stringify(value)}\n`);
  const scriptSchema = omp.zod.object({
   hold: omp.zod.boolean().optional(),
+  payload: omp.zod.enum(["native", "mixed", "lost", "duplicate", "partial", "unsupported", "unobserved"]).optional(),
   calls: omp.zod.array(omp.zod.object({ name: omp.zod.string(), arguments: omp.zod.record(omp.zod.string(), omp.zod.unknown()) })).optional(),
  });
  omp.on("session_start", (_event, ctx) => {
@@ -38,6 +39,26 @@ export default function observe(omp: ExtensionAPI) {
     const text = typeof last?.content === "string" ? last.content : last?.content?.filter(p => p.type === "text").map(p => p.text).join("\n") ?? "";
     const directive = last?.role === "user" ? /(?:^|\n)FIXTURE (\{[^\n]*\})/.exec(text)?.[1] : undefined;
     const script = scriptSchema.parse(directive ? JSON.parse(directive) : {});
+    const lastUser = context.messages.findLast(message => message.role === "user");
+    const userText = typeof lastUser?.content === "string" ? lastUser.content : lastUser?.content?.filter(part => part.type === "text").map(part => part.text).join("\n") ?? "";
+    const previousDirective = /(?:^|\n)FIXTURE (\{[^\n]*\})/.exec(userText)?.[1];
+    const payloadKind = script.payload ?? (previousDirective ? scriptSchema.parse(JSON.parse(previousDirective)).payload : undefined);
+    if (payloadKind && payloadKind !== "unobserved") {
+     const blocks = typeof context.systemPrompt === "string" ? [context.systemPrompt] : context.systemPrompt ?? [];
+     const full = blocks.find(block => block.startsWith("# Ponytail\n")) ?? "";
+     let system = blocks;
+     if (payloadKind === "lost") system = blocks.filter(block => block !== full);
+     if (payloadKind === "duplicate") system = [...blocks, full];
+     const input = system.map(content => ({ role: "developer", content }));
+     let payload: unknown = { model: model.id, instructions: undefined, input: [...input, { role: "user", content: full }], tools: [{ description: full }], additional_tools: [{ description: full }] };
+     if (payloadKind === "mixed") payload = { model: model.id, instructions: blocks[0], input: [...blocks.slice(1).map(text => ({ role: "developer", content: [{ type: "input_text", text }] })), { role: "user", content: full }] };
+     if (payloadKind === "partial") payload = { model: model.id, instructions: full, input: [], previous_response_id: "synthetic" };
+     if (payloadKind === "unsupported") payload = { alien: full };
+     const before = JSON.stringify(payload);
+     const replacement = await options?.onPayload?.(payload, model);
+     // Хост возвращает исходный объект даже при отсутствии заменяющего обработчика.
+     record({ type: "payload", payload, unchanged: before === JSON.stringify(payload), replacement: replacement !== undefined && replacement !== payload });
+    }
     if (script.hold) {
      const gate = `${process.env.PONYTAIL_OBSERVATIONS}.release`;
      const { promise, resolve } = Promise.withResolvers<void>();

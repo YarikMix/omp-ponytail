@@ -55,30 +55,45 @@ export function inspectContext(blocks: readonly string[], rules: string | undefi
 	return { kind: "known", copies };
 }
 
-function completeInput(input: unknown): boolean {
-	if (typeof input === "string") return true;
-	if (!Array.isArray(input)) return false;
+function countResponseText(value: unknown, rules: string): number | undefined {
+	if (typeof value === "string") return countCopies(value, rules);
+	if (!Array.isArray(value)) return undefined;
+	let copies = 0;
+	for (const block of value) {
+		if (typeof block !== "object" || block === null || Array.isArray(block) || block.type !== "input_text" || typeof block.text !== "string") return undefined;
+		copies += countCopies(block.text, rules);
+	}
+	return copies;
+}
+
+function inspectInput(input: unknown, rules: string): number | undefined {
+	if (typeof input === "string") return 0;
+	if (!Array.isArray(input)) return undefined;
+	let copies = 0;
 	for (const item of input) {
-		if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
-		// Системные сообщения в input не входят в поддержанный контракт instructions.
-		if (item.role === "system" || item.role === "developer") return false;
-		if (item.role === "user" || item.role === "assistant") {
-			if (typeof item.content !== "string" && !Array.isArray(item.content)) return false;
+		if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+		if ("role" in item && "type" in item && item.type !== "message") return undefined;
+		if (item.role === "system" || item.role === "developer") {
+			const count = countResponseText(item.content, rules);
+			if (count === undefined) return undefined;
+			copies += count;
+		} else if (item.role === "user" || item.role === "assistant") {
+			if (typeof item.content !== "string" && !Array.isArray(item.content)) return undefined;
 		} else {
-			if ("role" in item) return false;
+			if ("role" in item) return undefined;
 			if (item.type === "function_call") {
-				if (typeof item.call_id !== "string" || typeof item.name !== "string" || typeof item.arguments !== "string") return false;
+				if (typeof item.call_id !== "string" || typeof item.name !== "string" || typeof item.arguments !== "string") return undefined;
 			} else if (item.type === "function_call_output") {
-				if (typeof item.call_id !== "string" || typeof item.output !== "string") return false;
+				if (typeof item.call_id !== "string" || typeof item.output !== "string") return undefined;
 			} else if (item.type === "reasoning") {
-				if (typeof item.id !== "string" || !Array.isArray(item.summary)) return false;
+				if (typeof item.id !== "string" || !Array.isArray(item.summary)) return undefined;
 				for (const part of item.summary) {
-					if (typeof part !== "object" || part === null || Array.isArray(part) || part.type !== "summary_text" || typeof part.text !== "string") return false;
+					if (typeof part !== "object" || part === null || Array.isArray(part) || part.type !== "summary_text" || typeof part.text !== "string") return undefined;
 				}
-			} else return false;
+			} else return undefined;
 		}
 	}
-	return true;
+	return copies;
 }
 
 export function inspectPayload(payload: unknown, rules: string | undefined): Evidence {
@@ -88,10 +103,17 @@ export function inspectPayload(payload: unknown, rules: string | undefined): Evi
 	if (responses && ("messages" in payload || "system" in payload)) return unknown("ambiguous-format");
 	if (("partial" in payload && payload.partial === true) || ("previous_response_id" in payload && payload.previous_response_id != null)) return unknown("incomplete-payload");
 	if (responses) {
-		if ("input" in payload && (!completeInput(payload.input) || !("model" in payload) || typeof payload.model !== "string")) return unknown("incomplete-payload");
-		const instructions = "instructions" in payload ? payload.instructions : "";
-		if (typeof instructions !== "string") return unknown("incomplete-payload");
-		return { kind: "known", copies: countCopies(instructions, rules) };
+		let copies = 0;
+		if ("input" in payload) {
+			if (!("model" in payload) || typeof payload.model !== "string") return unknown("incomplete-payload");
+			const count = inspectInput(payload.input, rules);
+			if (count === undefined) return unknown("incomplete-payload");
+			copies = count;
+		}
+		const instructions = "instructions" in payload ? payload.instructions : undefined;
+		if (instructions !== undefined && typeof instructions !== "string") return unknown("incomplete-payload");
+		if (instructions === undefined && !("input" in payload)) return unknown("incomplete-payload");
+		return { kind: "known", copies: copies + countCopies(instructions ?? "", rules) };
 	}
 	if (!("messages" in payload)) {
 		if ("system" in payload || "model" in payload) return unknown("incomplete-payload");

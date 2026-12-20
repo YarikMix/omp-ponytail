@@ -28,6 +28,18 @@ describe("full system evidence", () => {
 		expect(inspectPayload({ model: "synthetic", input: [{ role: "user", content: rules }], instructions: rules + rules }, rules)).toEqual(known(2));
 	});
 
+	test("counts complete native Responses developer items and mixed instructions without tools or users", () => {
+		const input = [{ role: "developer", content: rules }, { role: "user", content: rules }];
+		expect(inspectPayload({ model: "native", instructions: undefined, input }, rules)).toEqual(known(1));
+		expect(inspectPayload({ model: "native", instructions: rules, input }, rules)).toEqual(known(2));
+		expect(inspectPayload({ model: "native", instructions: "base", input: [{ type: "message", role: "developer", content: [{ type: "input_text", text: rules }] }], additional_tools: [{ description: rules }], tools: [{ description: rules }] }, rules)).toEqual(known(1));
+		expect(inspectPayload({ model: "native", input: [{ role: "system", content: rules }] }, rules)).toEqual(known(1));
+		for (const content of [null, [{ type: "input_image", text: rules }], [{ type: "input_text" }]]) {
+			expect(inspectPayload({ model: "native", instructions: rules, input: [{ role: "developer", content }] }, rules)).toEqual(unknown("incomplete-payload"));
+		}
+		expect(inspectPayload({ model: "native", instructions: rules, input, previous_response_id: "old" }, rules)).toEqual(unknown("incomplete-payload"));
+	});
+
 	test("counts Chat Completions system and developer text arrays, not user or tools", () => {
 		const payload = { model: "synthetic", messages: [
 			{ role: "system", content: [{ type: "text", text: rules }, { type: "text", text: rules }] },
@@ -69,7 +81,7 @@ describe("full system evidence", () => {
 		{ model: "synthetic", messages: [{ role: "system" }] },
 		{ model: "synthetic", messages: [{ role: "system", content: [{ type: "image", text: rules }] }] },
 		{ model: "synthetic", messages: [{ role: "alien", content: rules }] },
-		{ model: "synthetic", input: [{ role: "system", content: rules }] },
+		{ model: "synthetic", input: [{ role: "system", content: [{ type: "image", text: rules }] }] },
 		{ instructions: rules, input: null },
 	])("distinguishes incomplete payloads from verified absence: %p", payload => {
 		expect(inspectPayload(payload, rules)).toEqual(unknown("incomplete-payload"));

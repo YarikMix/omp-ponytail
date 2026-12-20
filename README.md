@@ -1,6 +1,6 @@
 # @yarikmix/omp-ponytail
 
-Private native OMP package, version 5.4.0-omp.2. TypeScript runs directly; no build or runtime dependencies. Target host: OMP 19.8.4. The host API is imported as a TypeScript type only and is not installed by this package.
+Private native OMP package, version 5.4.0-omp.3. TypeScript runs directly; no build or runtime dependencies. Supported hosts: OMP 19.8.4 and omp-dev 19.8.6. The host API is imported as a TypeScript type only and is not installed by this package.
 
 Adapted from [DietrichGebert/ponytail v5.4.0](https://github.com/DietrichGebert/ponytail/tree/4b36f09c2754e7663f93afe1ee8b79b684e59356), exact SHA 4b36f09c2754e7663f93afe1ee8b79b684e59356, by DietrichGebert. Full upstream MIT is in LICENSE.
 
@@ -10,13 +10,26 @@ Adapted from [DietrichGebert/ponytail v5.4.0](https://github.com/DietrichGebert/
 | --- | --- |
 | /ponytail on | Enable Full in this branch |
 | /ponytail off | Disable general rules in this branch |
-| /ponytail status or /ponytail | Show on/off; no model request |
+| /ponytail status or /ponytail | Show mode and current evidence; no model request |
+| /ponytail doctor | Detailed current evidence and seven-day session history; no model request |
 | /ponytail-review [target] | Read-only diff review; default uncommitted, otherwise last commit |
 | /ponytail-audit [scope] | Read-only ranked audit |
 | /ponytail-debt [scope or marker] | Read-only shortcut/legacy ponytail ledger |
 | /ponytail-help | Command and state reference |
 
-Only explicit on/off changes state. Unknown or extra control arguments show usage. New sessions and new subagents default on. Restored sessions use the last valid custom ponytail-mode entry in the selected branch (full/off; legacy lite/ultra mean on). No history entry is written for status, restoration or repeated settings. off affects future prompts, not earlier conversation or rules the model has already seen. The indicator is present only when instructions are active; headless diagnostics go to stderr, leaving RPC stdout as JSONL.
+Only explicit on/off changes state. Unknown or extra control arguments show usage. New sessions and new subagents default on. Restored sessions use the last valid custom ponytail-mode entry in the selected branch (full/off; legacy lite/ultra mean on). No mode history entry is written for status, doctor, restoration or repeated settings. off affects future prompts, not earlier conversation or rules the model has already seen. Headless command diagnostics go to stderr, leaving RPC stdout as JSONL.
+
+## Diagnostics and limits
+
+The Full indicator distinguishes preparation (`Full …`), one complete copy in recognized system request fields (`Full ×1`), missing rules (`Full !0`), duplicates (`Full !×N`), insufficient evidence (`Full ?`) and unavailable rules (`Full !rules`). New preparation, revive, branch/session changes and an unsupported or unobserved transport invalidate earlier success. Off hides Full; independent child warnings can remain as `SDD !N` and `SDD ?N`. These are observations, **not proof of network delivery, model compliance or causal influence**.
+
+`/ponytail doctor` and the read-only, argument-free `ponytail_diagnostics` tool use the same summary: availability, latest observation time/reason, package version, separate hook/context/request observations, misses, duplicates and one row per linked SDD agent. A confirmed launch with no observations remains unknown; another agent of the same role cannot hide it. Parent scope is its session plus directly confirmed SDD children; children see only themselves. No session/agent ID lookup is offered. Open an old session with resume to inspect its history. Role permissions remain authoritative; the tool is not a permissions bypass or an automatic prompt report. An explicit tool call/output can remain in ordinary OMP conversation history.
+
+History stores only compact facts and opaque IDs in a private `ponytail-diagnostics/history.sqlite` directory inside the confidently selected active profile (`PI_CODING_AGENT_DIR`). Without a known profile or a persisted session, including `--no-session`, it stays in memory and doctor explains why. Storage failures preserve available in-process evidence and mark incompleteness; no corrupt/foreign database is reset. No prompt, request, task text, secret or raw error is stored there.
+
+The rolling window is **168 hours UTC**; the exact boundary is excluded on every read. Physical cleanup occurs on open and at least hourly during activity, not while OMP is closed. No promise of physical erasure from filesystem journals/backups. Doctor labels seven-day totals as whole-session history, not the current branch; current agent results belong to this OMP run, survive `/reload`, and do not become current again after a process restart. UI refreshes on events and explicit reads, with bounded indexed history reads and no polling timer. Request observations include an explicit unknown when the transport hook was not observed; counts are not network request counts.
+
+Recognized full payloads include Responses `instructions` plus native `input` system/developer strings or `input_text` blocks, Chat Completions system/developer messages, and Messages system text. Copies across Responses fields are added together. User text, tools and `additional_tools` never count. Partial/referenced/ambiguous or unsupported payloads remain unknown. Observers never replace the payload.
 
 ## Native package and differences
 
