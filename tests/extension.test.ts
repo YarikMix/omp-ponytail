@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { formatDoctor, formatStatus, type DiagnosticsSnapshot } from "../extensions/diagnostics";
+import { scopeFor } from "../extensions/agents";
+import { historyId, openHistory } from "../extensions/history";
 
 const root = new URL("../", import.meta.url);
 const names = ["ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-help"];
@@ -155,6 +157,54 @@ test("memory child warnings survive A B A and reload while off hides the entire 
  await h.command("off"); expect(h.statuses.get("ponytail")).toBeUndefined();
  expect((await h.diagnostics()).details.history.agents[0].coverage).toBe("no-observations");
  await h.command("doctor"); expect(h.notices.at(-1)!.text).toContain("sdd-implementer");
+});
+
+test("doctor displays historical child results and times without reviving footer warnings", async () => {
+ const directory = await mkdtemp(join(tmpdir(), "ponytail-historical-")); temporary.push(directory);
+ const h = await host({ profile: directory }); h.session("resumed", join(directory, "session.jsonl"));
+ const scope = scopeFor(h.ctx);
+ const old = openHistory(directory, Date.now);
+ const atMs = Date.now() - 1000;
+ try {
+  old.snapshot({ ...scope, runId: "previous-process" });
+  for (const [id, copies] of [["good", 1], ["missing", 0]] as const) {
+   old.record({ ...scope, runId: "previous-process", agentId: id, role: "sdd-implementer", parent: { sessionId: scope.sessionId!, agentId: scope.agentId } }, { atMs, mode: "full", stage: "request", result: { kind: "known", copies } });
+  }
+ } finally { old.close(); }
+ await h.event("session_start"); await h.command("doctor");
+ const text = h.notices.at(-1)!.text;
+ const missing = `sdd-implementer ${historyId("missing").slice(0, 8)}: Full !0; historical; ${new Date(atMs).toISOString()}`;
+ const good = `sdd-implementer ${historyId("good").slice(0, 8)}: Full ×1; historical; ${new Date(atMs).toISOString()}`;
+ expect(text).toContain(missing); expect(text).toContain(good);
+ expect(text.indexOf(missing)).toBeLessThan(text.indexOf(good));
+ expect(h.statuses.get("ponytail")).not.toContain("SDD");
+ await h.event("session_shutdown");
+});
+
+for (const read of ["doctor", "status", "tool"] as const) test(`explicit ${read} refreshes idle child evidence in the footer`, async () => {
+ const directory = await mkdtemp(join(tmpdir(), "ponytail-idle-child-")); temporary.push(directory);
+ const h = await host({ profile: directory }); h.session("idle", join(directory, "session.jsonl"));
+ await h.event("session_start");
+ await h.event("tool_result", { type: "tool_result", toolName: "task", details: { results: [{ id: "Child", agent: "sdd-implementer", requests: 1 }] } });
+ expect(h.statuses.get("ponytail")).toContain("SDD ?1");
+ const scope = scopeFor(h.ctx);
+ const child = openHistory(directory, Date.now);
+ try {
+  for (const [copies, warning] of [[0, true], [1, false]] as const) {
+   child.record({ ...scope, agentId: historyId("agent:Child"), role: "sdd-implementer", parent: { sessionId: scope.sessionId!, agentId: scope.agentId } }, { atMs: Date.now(), mode: "full", stage: "request", result: { kind: "known", copies } });
+   if (read === "tool") {
+    const result = await h.diagnostics();
+    expect(h.statuses.get("ponytail")).toBe(formatStatus(result.details));
+    expect(result.content[0].text).toContain(warning ? "SDD !1" : "history requests=2");
+   } else {
+    await h.command(read);
+    if (warning) expect(h.notices.at(-1)!.text).toContain("SDD !1");
+    else expect(h.notices.at(-1)!.text).not.toContain("SDD !");
+   }
+   if (warning) expect(h.statuses.get("ponytail")).toContain("SDD !1");
+   else expect(h.statuses.get("ponytail")).not.toContain("SDD");
+  }
+ } finally { child.close(); await h.event("session_shutdown"); }
 });
 
 test("unsaved sessions remain separate and recover only their own volatile history", async () => {

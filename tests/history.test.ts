@@ -197,6 +197,26 @@ describe("private seven-day history", () => {
 		expect(db.query("SELECT count(*) AS n FROM events").get()).toEqual({ n: 1 });
 	});
 
+	test.each([false, true])("recovered disk preserves only lost unsaved evidence markers: persisted=%p", persisted => {
+		const root = persisted ? profile() : join(profile(), "recoverable");
+		let now = start;
+		const first = open(root, () => now);
+		first.record(self, request());
+		first.close();
+		const elsewhere = open(join(profile(), "unavailable"));
+		for (let index = 0; index < 10_000; index++) elsewhere.record(self, request());
+		if (!persisted) mkdirSync(root);
+		const nextRun = { ...self, runId: "recovered-run" };
+		const recovered = open(root, () => now);
+		const snapshot = recovered.snapshot(nextRun);
+		expect(snapshot.availability).toBe("disk");
+		expect(snapshot.window.counts.request).toBe(persisted ? 1 : 0);
+		expect(snapshot.complete).toBe(persisted);
+		expect(snapshot.reason).toBe(persisted ? undefined : "limit");
+		now += 168 * hour;
+		expect(recovered.snapshot(nextRun).complete).toBe(true);
+	});
+
 	test("a busy database falls back immediately with current facts and no replay duplicates", () => {
 		const root = profile();
 		const h = open(root);

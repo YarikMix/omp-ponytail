@@ -19,7 +19,7 @@ export default function ponytail(omp: ExtensionAPI): void {
   else console.error(message);
  }
 
- function status(ctx: ExtensionContext) { diagnostics.status(ctx); }
+ function status(ctx: ExtensionContext) { return diagnostics.status(ctx); }
 
  async function body(name: string, ctx: ExtensionContext): Promise<string> {
   const path = fileURLToPath(new URL(`../skills/${name}/SKILL.md`, import.meta.url));
@@ -100,7 +100,7 @@ export default function ponytail(omp: ExtensionAPI): void {
   parameters: omp.zod.object({}).strict(), approval: "read", mcpReadOnlyHint: true,
   async execute(_id, params, _signal, _onUpdate, ctx) {
    if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length) throw new Error("ponytail_diagnostics accepts no arguments");
-   const snapshot = diagnostics.snapshot(ctx);
+   const snapshot = status(ctx);
    return { content: [{ type: "text", text: formatDoctor(snapshot) }], details: snapshot };
   },
  });
@@ -113,7 +113,7 @@ export default function ponytail(omp: ExtensionAPI): void {
   async handler(args, ctx) {
    const command = parseCommand(args);
    if (command === "invalid") { notify(ctx, "Usage: /ponytail [on|off|status|doctor]"); return; }
-   if (command === "doctor") { notify(ctx, formatDoctor(diagnostics.snapshot(ctx))); return; }
+   if (command === "doctor") { notify(ctx, formatDoctor(status(ctx))); return; }
    if (command !== "status" && enabled !== (command === "on")) {
     const next = command === "on";
     omp.appendEntry("ponytail-mode", { mode: next ? "full" : "off" });
@@ -121,9 +121,8 @@ export default function ponytail(omp: ExtensionAPI): void {
     requestObserved = false;
     if (enabled) await loadRules(ctx);
     else availability(ctx);
-    status(ctx);
    }
-   notify(ctx, `Ponytail: ${enabled ? "on" : "off"} · ${formatStatus(diagnostics.snapshot(ctx)) ?? "off"}`);
+   notify(ctx, `Ponytail: ${enabled ? "on" : "off"} · ${formatStatus(status(ctx)) ?? "off"}`);
   },
  });
 

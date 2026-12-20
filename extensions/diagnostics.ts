@@ -89,8 +89,9 @@ export function formatDoctor(snapshot: DiagnosticsSnapshot): string {
   if (status === "pending" || status === "unknown") return 1;
   return 2;
  };
- for (const agent of [...history.agents].sort((a, b) => priority(a.current.current.status) - priority(b.current.current.status))) {
-  const state = agent.current.current;
+ const agentState = (agent: HistorySnapshot["agents"][number]) => (agent.coverage === "historical" ? agent.window : agent.current).current;
+ for (const agent of [...history.agents].sort((a, b) => priority(agentState(a).status) - priority(agentState(b).status))) {
+  const state = agentState(agent);
   const time = state.observation ? new Date(state.observation.atMs).toISOString() : "no current observation";
   lines.push(`${agent.role} ${agent.agentId.slice(0, 8)}: ${label(state.status, state.observation)}; ${agent.coverage}; ${time}; history requests=${agent.window.counts.request}`);
  }
@@ -126,7 +127,11 @@ export function createDiagnostics(state: () => { mode: Mode; rulesAvailable: boo
  return {
   record,
   snapshot,
-  status(ctx: ExtensionContext) { if (ctx.hasUI) ctx.ui.setStatus("ponytail", formatStatus(snapshot(ctx))); },
+  status(ctx: ExtensionContext) {
+   const value = snapshot(ctx);
+   if (ctx.hasUI) ctx.ui.setStatus("ponytail", formatStatus(value));
+   return value;
+  },
   children(event: unknown, ctx: ExtensionContext) {
    const bound = bind(ctx);
    const children = confirmedChildren(event, ctx);

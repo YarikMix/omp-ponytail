@@ -47,7 +47,7 @@ const processState = globalThis as typeof globalThis & { [memoryKey]?: ProcessMe
 // Соединения закрываются при переключении и /reload; обезличенные факты живут до TTL.
 const memory = processState[memoryKey] ??= { entries: new Map(), truncated: new Map(), sequence: 0 };
 function memorySession(group: string, key: Identity): string {
-	return historyId(`${group}:${key.session}:${key.run}`);
+	return historyId(`${group}:${key.session}`);
 }
 function pruneMemory(atMs: number): void {
 	for (const [id, entry] of memory.entries) if (entry.observation.atMs <= atMs - ttlMs) memory.entries.delete(id);
@@ -56,7 +56,7 @@ function pruneMemory(atMs: number): void {
 	while (memory.entries.size > limit) {
 		const [id, entry] = memory.entries.entries().next().value!;
 		memory.entries.delete(id);
-		memory.truncated.set(memorySession(entry.group, entry), atMs);
+		if (!entry.persisted) memory.truncated.set(memorySession(entry.group, entry), atMs);
 	}
 	while (memory.truncated.size > limit) {
 		memory.truncated.delete(memory.truncated.keys().next().value!);
@@ -324,7 +324,7 @@ export function openHistory(agentDir: string | undefined, now: () => number, vol
 			}
 			let snapshotReason = reason;
 			if (unsaved && !snapshotReason) snapshotReason = "storage-unavailable";
-			if (truncated || !db && (memory.overflowAtMs !== undefined || memory.truncated.has(memorySession(group, key)))) snapshotReason = "limit";
+			if (truncated || memory.overflowAtMs !== undefined || memory.truncated.has(memorySession(group, key))) snapshotReason = "limit";
 			if (closed) snapshotReason = "closed";
 			return {
 				availability: db ? "disk" : "memory", complete: !!db && !snapshotReason,
