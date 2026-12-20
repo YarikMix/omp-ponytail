@@ -1,6 +1,6 @@
 # @yarikmix/omp-ponytail
 
-Private native OMP package, version 5.4.0-omp.4. TypeScript runs directly; no build or runtime dependencies. Supported hosts: OMP 19.8.4 and omp-dev 19.8.6. The host API is imported as a TypeScript type only and is not installed by this package.
+Private native OMP package, version 5.4.0-omp.5. TypeScript runs directly; no build or runtime dependencies. Supported hosts: OMP 19.8.4 and omp-dev 19.8.6. The host API is imported as a TypeScript type only and is not installed by this package.
 
 Adapted from [DietrichGebert/ponytail v5.4.0](https://github.com/DietrichGebert/ponytail/tree/4b36f09c2754e7663f93afe1ee8b79b684e59356), exact SHA 4b36f09c2754e7663f93afe1ee8b79b684e59356, by DietrichGebert. Full upstream MIT is in LICENSE.
 
@@ -29,7 +29,7 @@ History stores only compact facts and opaque IDs in a private `ponytail-diagnost
 
 The rolling window is **168 hours UTC**; the exact boundary is excluded on every read. Physical cleanup occurs on open and at least hourly during activity, not while OMP is closed. No promise of physical erasure from filesystem journals/backups. Doctor labels seven-day totals as whole-session history, not the current branch; current agent results belong to this OMP run, survive `/reload`, and do not become current again after a process restart. UI refreshes on events and explicit reads, with bounded indexed history reads and no polling timer. Request observations include an explicit unknown when the transport hook was not observed; counts are not network request counts.
 
-Recognized full payloads include Responses `instructions` plus native `input` system/developer strings or `input_text` blocks, Chat Completions system/developer messages, and Messages system text. Copies across Responses fields are added together. User text, tools and `additional_tools` never count. Partial/referenced/ambiguous or unsupported payloads remain unknown. Observers never replace the payload.
+Recognized full payloads include Responses `instructions` plus native `input` system/developer strings or `input_text` blocks, Chat Completions system/developer messages, and Messages system text. Copies across Responses fields are added together. User text, tools and `additional_tools` never count. Responses history can contain custom calls, text/image/file tool outputs, replayed reasoning and compaction items. These never count as instructions. Partial, referenced, ambiguous or malformed requests remain unknown. Doctor reports a fixed reason such as `response-reference`, `invalid-tool-output`, `invalid-system-content` or `unsupported-input-item` without storing the offending value. Older history may still show `incomplete-payload`. Observers never replace the payload.
 
 ## Native package and differences
 
