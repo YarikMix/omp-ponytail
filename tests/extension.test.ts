@@ -65,6 +65,7 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
   session(id: string, file?: string) { session = { id, file }; },
   async reload() { await events.get("session_shutdown")?.({}, ctx); module.default(api); await events.get("session_start")?.({}, ctx); },
   async event(name: string, value: unknown = {}) { return await events.get(name)?.(value, ctx); },
+  async startTurn() { await events.get("context")?.({}, ctx); await events.get("turn_start")?.({}, ctx); },
   async prompt(systemPrompt = ["foreign prefix"]) { effectivePrompt = (await events.get("before_agent_start")!({ systemPrompt, reason: "prompt" }, ctx))?.systemPrompt ?? systemPrompt; await events.get("agent_start")?.({}, ctx); return effectivePrompt; },
   async diagnostics(params = {}) { return await tools.get("ponytail_diagnostics")?.execute("test", params, undefined, undefined, ctx); },
   async command(args: string, name = "ponytail") { await commands.get(name)!.handler(args, ctx); },
@@ -77,7 +78,7 @@ const off = [{ type: "custom", customType: "ponytail-mode", data: { mode: "off" 
 test("diagnostics observes requests without replacement and resets every preparation", async () => {
  const h = await host(); await h.event("session_start");
  expect(h.statuses.get("ponytail")).toContain("Full …");
- const rules = (await h.prompt())[1]; await h.event("context");
+ const rules = (await h.prompt())[1]; await h.startTurn();
  const payload = Object.freeze({ model: "native", input: [{ role: "developer", content: rules }] });
  let writes = h.statusWrites.length;
  expect(await h.event("before_provider_request", { payload })).toBeUndefined();
@@ -89,7 +90,7 @@ test("diagnostics observes requests without replacement and resets every prepara
  await h.event("before_provider_request", { payload });
  await h.event("before_agent_start", { systemPrompt: ["base", rules], reason: "revive" });
  expect(h.statuses.get("ponytail")).toContain("Full ?");
- await h.prompt(); await h.event("context"); await h.event("agent_end");
+ await h.prompt(); await h.startTurn(); await h.event("agent_end");
  expect(h.statuses.get("ponytail")).toContain("Full ?");
  await h.event("before_provider_request", { payload }); await h.event("session_branch");
  expect(h.statuses.get("ponytail")).toContain("Full …");
@@ -99,7 +100,7 @@ test("diagnostics observes requests without replacement and resets every prepara
 
 test("doctor and read-only tool share scoped data without messages or mode entries", async () => {
  const h = await host(); await h.event("session_start");
- const rules = (await h.prompt())[1]; await h.event("context");
+ const rules = (await h.prompt())[1]; await h.startTurn();
  await h.event("before_provider_request", { payload: { instructions: rules } });
  const result = await h.diagnostics();
  expect(result?.details.mode).toBe("full"); expect(result?.details.history.current.current.status).toBe("verified");
@@ -115,10 +116,55 @@ test("doctor and read-only tool share scoped data without messages or mode entri
  await h.event("session_shutdown");
 });
 
+// Генерация заголовка во время ответа и обработка контекста перед agent_end не открывают ход.
+test("a title request and a trailing context cannot replace the last primary request", async () => {
+ const h = await host(); await h.event("session_start");
+ const rules = (await h.prompt())[1];
+ const primary = { payload: { instructions: rules } };
+ await h.startTurn(); await h.event("message_start", { message: { role: "user" } });
+ await h.event("before_provider_request", primary);
+ await h.event("message_start", { message: { role: "assistant" } });
+ await h.event("context"); await h.event("before_provider_request", { payload: { instructions: "title" } });
+ expect((await h.diagnostics()).details.history.current.current.status).toBe("verified");
+ await h.event("turn_end");
+ await h.startTurn(); await h.event("before_provider_request", primary);
+ await h.event("message_start", { message: { role: "assistant" } });
+ await h.event("turn_end"); await h.event("context"); await h.event("agent_end");
+ await h.command("doctor");
+ expect(h.statuses.get("ponytail")).toContain("Full ×1");
+ expect(h.notices.at(-1)!.text).toContain("context=2, request=2");
+ expect((await h.diagnostics()).details.history.window.checks.request).toEqual({ known: 2, missing: 0, duplicates: 0, unknown: 0 });
+});
+
+test("a real continuation without a payload invalidates success once, even with later side traffic", async () => {
+ const h = await host(); await h.event("session_start");
+ const rules = (await h.prompt())[1];
+ const primary = { payload: { instructions: rules } };
+ await h.startTurn(); await h.event("before_provider_request", primary); await h.event("turn_end");
+ await h.startTurn();
+ expect(h.statuses.get("ponytail")).toContain("Full …");
+ await h.event("message_start", { message: { role: "assistant" } });
+ await h.event("context"); await h.event("before_provider_request", primary);
+ await h.event("turn_end"); await h.event("agent_end");
+ const summary = (await h.diagnostics()).details.history.window;
+ expect(summary.checks.request).toEqual({ known: 1, missing: 0, duplicates: 0, unknown: 1 });
+ expect(summary.latest.request?.result).toEqual({ kind: "unknown", reason: "transport-unobserved" });
+ expect(h.statuses.get("ponytail")).toContain("Full ?");
+});
+
+test.each([["missing", "Full !0"], ["duplicate", "Full !×2"]])("trailing context preserves a real %s failure", async (kind, marker) => {
+ const h = await host(); await h.event("session_start");
+ const rules = (await h.prompt())[1];
+ await h.startTurn(); await h.event("before_provider_request", { payload: { instructions: kind === "duplicate" ? rules + rules : "" } });
+ await h.event("context"); await h.event("agent_end");
+ expect(h.statuses.get("ponytail")).toContain(marker);
+ expect((await h.diagnostics()).details.history.window.counts.request).toBe(1);
+});
+
 // Фоновый запрос после agent_end не относится к завершившемуся основному циклу.
 test("idle side context and missing duplicate payloads cannot replace primary evidence", async () => {
  const h = await host(); await h.event("session_start");
- const rules = (await h.prompt())[1]; await h.event("context");
+ const rules = (await h.prompt())[1]; await h.startTurn();
  await h.event("before_provider_request", { payload: { instructions: rules } }); await h.event("agent_end");
  const before = (await h.diagnostics()).details.history.current;
  const writes = h.statusWrites.length;
@@ -128,7 +174,7 @@ test("idle side context and missing duplicate payloads cannot replace primary ev
  expect(h.statusWrites).toHaveLength(writes);
  expect(h.statuses.get("ponytail")).toContain("Full ×1");
  expect((await h.diagnostics()).details.history.current).toEqual(before);
- await h.prompt(); await h.event("context");
+ await h.prompt(); await h.startTurn();
  await h.event("before_provider_request", { payload: { alien: rules } }); await h.event("agent_end");
  expect(h.statuses.get("ponytail")).toContain("Full ?");
 });
@@ -209,7 +255,7 @@ for (const read of ["doctor", "status", "tool"] as const) test(`explicit ${read}
 
 test("unsaved sessions remain separate and recover only their own volatile history", async () => {
  const h = await host(); h.session("volatile-A"); await h.event("session_start");
- const rules = (await h.prompt())[1]; await h.event("context");
+ const rules = (await h.prompt())[1]; await h.startTurn();
  await h.event("before_provider_request", { payload: { instructions: rules } }); await h.event("agent_end");
  h.session("volatile-B"); await h.event("session_switch");
  expect((await h.diagnostics()).details.history.window.counts.request).toBe(0);

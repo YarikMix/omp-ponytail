@@ -10,8 +10,7 @@ const actions = ["ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail
 export default function ponytail(omp: ExtensionAPI): void {
  let enabled = true;
  let rules: string | undefined;
- let requestObserved = false;
- let primaryActive = false;
+ let turn: "idle" | "waiting" | "observed" = "idle";
  const diagnostics = createDiagnostics(() => ({ mode: enabled ? "full" : "off", rulesAvailable: rules !== undefined }), () => omp.pi.getAgentDir());
 
  function notify(ctx: ExtensionContext, message: string, type: "info" | "error" = "info") {
@@ -49,8 +48,7 @@ export default function ponytail(omp: ExtensionAPI): void {
  for (const event of ["session_start", "session_switch", "session_tree", "session_branch"] as const) {
   omp.on(event, async (_event, ctx) => {
    enabled = isEnabled(ctx.sessionManager.getBranch());
-   requestObserved = false;
-   primaryActive = false;
+   turn = "idle";
    if (enabled) await loadRules(ctx);
    else availability(ctx);
    status(ctx);
@@ -58,7 +56,7 @@ export default function ponytail(omp: ExtensionAPI): void {
  }
 
  omp.on("before_agent_start", async (event, ctx) => {
-  requestObserved = false;
+  turn = "idle";
   if (enabled && rules === undefined) await loadRules(ctx);
   if (event.reason === "revive") diagnostics.record(ctx, { stage: "revive", result: { kind: "discarded" } });
   else {
@@ -72,27 +70,35 @@ export default function ponytail(omp: ExtensionAPI): void {
   return { systemPrompt: enabled && rules ? [...systemPrompt, rules] : systemPrompt };
  });
 
- omp.on("agent_start", () => { primaryActive = true; requestObserved = false; });
- omp.on("context", (_event, ctx) => {
-  if (!primaryActive) return;
-  requestObserved = false;
+ // OMP готовит контекст и для служебных запросов. Основной ход начинается только на turn_start.
+ omp.on("turn_start", (_event, ctx) => {
+  turn = "waiting";
   diagnostics.record(ctx, { stage: "context", result: inspectContext(ctx.getSystemPrompt(), rules) });
   status(ctx);
  });
  omp.on("before_provider_request", (event, ctx) => {
-  if (!primaryActive) return;
-  requestObserved = true;
+  if (turn === "idle") return;
+  turn = "observed";
   diagnostics.record(ctx, { stage: "request", result: inspectPayload(event.payload, rules) });
   status(ctx);
  });
- omp.on("agent_end", (_event, ctx) => {
-  if (!primaryActive) return;
-  primaryActive = false;
-  if (!requestObserved) diagnostics.record(ctx, { stage: "request", result: { kind: "unknown", reason: "transport-unobserved" } });
-  status(ctx);
+
+ function finishRequest(ctx: ExtensionContext) {
+  if (turn === "waiting") {
+   diagnostics.record(ctx, { stage: "request", result: { kind: "unknown", reason: "transport-unobserved" } });
+   status(ctx);
+  }
+  turn = "idle";
+ }
+
+ // Пока ответ ещё выводится, OMP уже может запрашивать заголовок или подсказку.
+ omp.on("message_start", (event, ctx) => {
+  if (event.message.role === "assistant") finishRequest(ctx);
  });
+ omp.on("turn_end", (_event, ctx) => finishRequest(ctx));
+ omp.on("agent_end", (_event, ctx) => { finishRequest(ctx); status(ctx); });
  omp.on("tool_result", (event, ctx) => { diagnostics.children(event, ctx); status(ctx); });
- omp.on("session_shutdown", () => { primaryActive = false; diagnostics.close(); });
+ omp.on("session_shutdown", () => { turn = "idle"; diagnostics.close(); });
 
  omp.registerTool({
   name: "ponytail_diagnostics", label: "Ponytail diagnostics",
@@ -118,7 +124,7 @@ export default function ponytail(omp: ExtensionAPI): void {
     const next = command === "on";
     omp.appendEntry("ponytail-mode", { mode: next ? "full" : "off" });
     enabled = next;
-    requestObserved = false;
+    turn = "idle";
     if (enabled) await loadRules(ctx);
     else availability(ctx);
    }
