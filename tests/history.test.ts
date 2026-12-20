@@ -367,16 +367,32 @@ describe("private seven-day history", () => {
 		} finally { lock.run("ROLLBACK"); }
 	});
 
-	test("bounds read work and marks truncation rather than claiming a complete history", () => {
+	test("truncation preserves newer missing results at the same time, including fallback", () => {
 		const root = profile();
 		const h = open(root);
 		h.record(self, request());
 		using db = sql(root);
-		const insert = db.query("INSERT INTO events (id, version, package, session, run, agent, parent, role, at, mode, stage, kind, copies, reason) SELECT ?, version, package, session, run, agent, parent, role, at, mode, stage, kind, copies, reason FROM events LIMIT 1");
-		db.transaction(() => { for (let i = 0; i < 10_001; i++) insert.run(`generated-${i}`); })();
+		const insert = db.query("INSERT INTO events (id, version, package, session, run, agent, parent, role, at, mode, stage, kind, copies, reason) SELECT ?, version, package, session, run, agent, parent, role, at, mode, stage, kind, 0, reason FROM events LIMIT 1");
+		db.transaction(() => { for (let i = 0; i < 10_000; i++) insert.run(`generated-${i}`); })();
 		const snapshot = h.snapshot(self);
 		expect(snapshot.complete).toBe(false);
 		expect(snapshot.reason).toBe("limit");
-		expect(snapshot.window.counts.request).toBeLessThanOrEqual(10_000);
+		expect(snapshot.window.counts.request).toBe(10_000);
+		expect(snapshot.current.current.status).toBe("missing");
+		expect(snapshot.current.checks.request.missing).toBe(10_000);
+		db.run("BEGIN EXCLUSIVE");
+		try {
+			const fallback = h.snapshot(self);
+			expect(fallback.availability).toBe("memory");
+			expect(fallback.complete).toBe(false);
+			expect(fallback.current.current.status).toBe("missing");
+			expect(fallback.current.counts.request).toBe(10_000);
+			h.record(self, request());
+			expect(h.snapshot(self).current.current.status).toBe("verified");
+			h.record(self, request(start, 0));
+			expect(h.snapshot(self).current.current.status).toBe("missing");
+		} finally { db.run("ROLLBACK"); }
+		expect(h.snapshot(self).current.current.status).toBe("missing");
+		expect(db.query("SELECT count(*) AS n FROM events").get()).toEqual({ n: 10_001 });
 	});
 });

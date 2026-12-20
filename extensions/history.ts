@@ -262,7 +262,8 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 					merged.set(entry.id, entry);
 				}
 			} catch { unavailable(); }
-			for (const [id, entry] of memory) if (!merged.has(id)) merged.set(id, entry);
+			// Пока диск доступен, память не возвращает вытесненные SQL-лимитом записи.
+			if (!db) for (const [id, entry] of memory) if (!merged.has(id)) merged.set(id, entry);
 			if (merged.size > limit) {
 				truncated = true;
 				while (merged.size > limit) merged.delete(merged.keys().next().value!);
