@@ -11,8 +11,7 @@ export default function ponytail(omp: ExtensionAPI): void {
 
  function notify(ctx: ExtensionContext, message: string, type: "info" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(message, type);
-  else if (type === "error") console.error(message);
-  else console.info(message);
+  else console.error(message);
  }
 
  function status(ctx: ExtensionContext) {
@@ -22,8 +21,9 @@ export default function ponytail(omp: ExtensionAPI): void {
  async function body(name: string, ctx: ExtensionContext): Promise<string> {
   const path = fileURLToPath(new URL(`../skills/${name}/SKILL.md`, import.meta.url));
   const matches = ctx.skills.filter(skill => skill.name === name);
-  // Не исполняем одноимённый навык из другого пакета, даже при коллизии discovery.
-  if (matches.length !== 1 || await realpath(matches[0].filePath) !== await realpath(path)) {
+  // Общие правила принадлежат расширению; allowlist роли ограничивает навыки, не режим.
+  // Одноимённый чужой навык по-прежнему не исполняем.
+  if (matches.length > 1 || (matches.length === 0 ? name !== "ponytail" : await realpath(matches[0].filePath) !== await realpath(path))) {
    throw new Error(`Missing or conflicting skill: ${name}`);
   }
   const text = await readFile(path, "utf8");

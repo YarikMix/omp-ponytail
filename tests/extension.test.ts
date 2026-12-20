@@ -11,7 +11,7 @@ type Delivery = { deliverAs: "followUp" } | undefined;
 type Command = { handler: (args: string, ctx: unknown) => Promise<void>; getArgumentCompletions: (prefix: string) => { value: string }[] };
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
-async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean } = {}) {
+async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean; mode?: "rpc" | "print" } = {}) {
  let base = root;
  if (options.isolated) {
   const dir = await mkdtemp(join(tmpdir(), "omp-ponytail-"));
@@ -30,6 +30,7 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
  let attempts = 0;
  let rejected = false;
  const ctx = {
+  mode: options.mode ?? "print",
   hasUI: options.ui !== false,
   ui: { notify(text: string, type: string) { notices.push({ text, type }); }, setStatus(key: string, text: string | undefined) { statuses.set(key, text); } },
   sessionManager: { getBranch: () => branch },
@@ -54,6 +55,16 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
 }
 
 const off = [{ type: "custom", customType: "ponytail-mode", data: { mode: "off" } }];
+
+test("a role skill allowlist does not disable the extension-owned general rules", async () => {
+ const h = await host(); h.ctx.skills = [];
+ await h.event("session_start");
+ expect((await h.prompt())[1]).toContain("# Ponytail");
+ expect(h.notices.filter(n => n.type === "error")).toEqual([]);
+ await h.command("", "ponytail-review");
+ expect(h.messages).toEqual([]);
+ expect(h.notices.some(n => n.type === "error")).toBe(true);
+});
 
 test("new session adds one canonical block and preserves other prompt blocks", async () => {
  const h = await host(); await h.event("session_start");
@@ -96,15 +107,28 @@ test("headless management remains observable and never calls UI or model", async
  const h = await host({ ui: false });
  h.ctx.ui.notify = () => { throw new Error("UI unavailable"); }; h.ctx.ui.setStatus = () => { throw new Error("UI unavailable"); };
  const output: string[] = [];
- const original = console.info;
+ const original = console.error;
  try {
-  console.info = message => { output.push(String(message)); };
+  console.error = message => { output.push(String(message)); };
   await h.event("session_start"); await h.command("status"); await h.command("off"); await h.command("invalid");
- } finally { console.info = original; }
+ } finally { console.error = original; }
  expect(output.some(line => line.includes("on"))).toBe(true);
  expect(output.some(line => line.includes("off"))).toBe(true);
  expect(output.some(line => line.includes("/ponytail"))).toBe(true);
  expect(await h.prompt()).toEqual(["foreign prefix"]); expect(h.attempts()).toBe(0);
+});
+
+test("headless RPC reports diagnostics without corrupting JSONL stdout", async () => {
+ const h = await host({ ui: false, mode: "rpc" });
+ const output: string[] = [];
+ const info = console.info, error = console.error;
+ try {
+  console.info = () => { throw new Error("RPC stdout must contain JSONL only"); };
+  console.error = message => { output.push(String(message)); };
+  await h.event("session_start"); await h.command("status"); await h.command("off"); await h.command("invalid");
+ } finally { console.info = info; console.error = error; }
+ expect(output).toEqual(["Ponytail: on", "Ponytail: off", "Usage: /ponytail [on|off|status]"]);
+ expect(h.attempts()).toBe(0);
 });
 
 for (const name of names.slice(1)) for (const idle of [true, false]) for (const enabled of [true, false]) {
