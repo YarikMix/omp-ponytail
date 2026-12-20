@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { version as packageVersion } from "../package.json";
-import { summarize, type Observation, type Summary } from "./evidence";
+import { summarize, unknownReasons, type Observation, type Summary } from "./evidence";
 
 export type Role = "main" | "other" | "sdd-implementer" | "sdd-escalation-implementer" | "sdd-reviewer" | "sdd-rereviewer" | "sdd-final-reviewer";
 export interface Scope {
@@ -35,7 +35,6 @@ export interface History {
 	close(): void;
 }
 const roles: readonly string[] = ["main", "other", "sdd-implementer", "sdd-escalation-implementer", "sdd-reviewer", "sdd-rereviewer", "sdd-final-reviewer"];
-const reasons = ["rules-unavailable", "unsupported-format", "incomplete-payload", "ambiguous-format", "transport-unobserved"];
 const ttlMs = 168 * 3_600_000;
 const limit = 10_000;
 type Identity = { session: string; run: string; agent: string; parent: string | null; role: Role };
@@ -128,7 +127,7 @@ function cleanObservation(value: Observation): Observation | undefined {
 	if (!value || !Number.isSafeInteger(value.atMs) || value.atMs < 0 || (value.mode !== "full" && value.mode !== "off") || !value.result) return;
 	const { atMs, mode, stage, result } = value;
 	if (result.kind === "unknown") {
-		if (!reasons.includes(result.reason)) return;
+		if (!unknownReasons.includes(result.reason)) return;
 		if ((stage === "load" || stage === "prepare") && result.reason === "rules-unavailable") return { atMs, mode, stage, result: { kind: "unknown", reason: "rules-unavailable" } };
 		if (stage === "request" || stage === "context") return { atMs, mode, stage, result: { kind: "unknown", reason: result.reason } };
 		return;

@@ -1,4 +1,11 @@
-export type UnknownReason = "rules-unavailable" | "unsupported-format" | "incomplete-payload" | "ambiguous-format" | "transport-unobserved";
+// Список общий для диагностики и SQLite. Старый код incomplete-payload нужен для чтения истории.
+export const unknownReasons = [
+	"rules-unavailable", "unsupported-format", "incomplete-payload", "ambiguous-format", "transport-unobserved",
+	"partial-payload", "response-reference", "invalid-model", "invalid-input", "invalid-instructions",
+	"invalid-system-content", "invalid-messages", "unsupported-role", "unsupported-input-item",
+	"invalid-tool-call", "invalid-tool-output", "invalid-reasoning", "invalid-compaction",
+] as const;
+export type UnknownReason = typeof unknownReasons[number];
 export type Evidence = { readonly kind: "known"; readonly copies: number } | { readonly kind: "unknown"; readonly reason: UnknownReason };
 export type Mode = "full" | "off";
 export type Stage = "load" | "prepare" | "revive" | "context" | "request" | "spawn";
@@ -66,78 +73,139 @@ function countResponseText(value: unknown, rules: string): number | undefined {
 	return copies;
 }
 
-function inspectInput(input: unknown, rules: string): number | undefined {
-	if (typeof input === "string") return 0;
-	if (!Array.isArray(input)) return undefined;
-	let copies = 0;
-	for (const item of input) {
-		if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
-		if ("role" in item && "type" in item && item.type !== "message") return undefined;
-		if (item.role === "system" || item.role === "developer") {
-			const count = countResponseText(item.content, rules);
-			if (count === undefined) return undefined;
-			copies += count;
-		} else if (item.role === "user" || item.role === "assistant") {
-			if (typeof item.content !== "string" && !Array.isArray(item.content)) return undefined;
-		} else {
-			if ("role" in item) return undefined;
-			if (item.type === "function_call") {
-				if (typeof item.call_id !== "string" || typeof item.name !== "string" || typeof item.arguments !== "string") return undefined;
-			} else if (item.type === "function_call_output") {
-				if (typeof item.call_id !== "string" || typeof item.output !== "string") return undefined;
-			} else if (item.type === "reasoning") {
-				if (typeof item.id !== "string" || !Array.isArray(item.summary)) return undefined;
-				for (const part of item.summary) {
-					if (typeof part !== "object" || part === null || Array.isArray(part) || part.type !== "summary_text" || typeof part.text !== "string") return undefined;
-				}
-			} else return undefined;
+function record(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonempty(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
+function validToolOutput(output: unknown): boolean {
+	if (typeof output === "string") return true;
+	if (!Array.isArray(output) || !output.length) return false;
+	for (const part of output) {
+		if (!record(part)) return false;
+		switch (part.type) {
+			case "input_text":
+				if (typeof part.text !== "string") return false;
+				break;
+			case "input_image":
+				if (part.file_id != null && !nonempty(part.file_id)) return false;
+				if (part.image_url != null && !nonempty(part.image_url)) return false;
+				if (part.file_id == null && part.image_url == null) return false;
+				break;
+			case "input_file":
+				if (part.file_id != null && !nonempty(part.file_id)) return false;
+				if (part.file_url !== undefined && !nonempty(part.file_url)) return false;
+				if (part.file_data !== undefined && !nonempty(part.file_data)) return false;
+				if (part.file_id == null && part.file_url === undefined && part.file_data === undefined) return false;
+				break;
+			default: return false;
 		}
 	}
-	return copies;
+	return true;
+}
+
+function validReasoning(item: Record<string, unknown>): boolean {
+	if (!Array.isArray(item.summary)) return false;
+	if (item.encrypted_content != null && !nonempty(item.encrypted_content)) return false;
+	for (const part of item.summary) {
+		if (!record(part) || part.type !== "summary_text" || typeof part.text !== "string") return false;
+	}
+	if (item.content != null) {
+		if (!Array.isArray(item.content)) return false;
+		for (const part of item.content) {
+			if (!record(part) || part.type !== "reasoning_text" || typeof part.text !== "string") return false;
+		}
+	}
+	// OMP может удалять id при повторной отправке истории, сохраняя само рассуждение.
+	if (item.id != null) return nonempty(item.id);
+	return item.encrypted_content != null || item.summary.length > 0 || (Array.isArray(item.content) && item.content.length > 0);
+}
+
+// История влияет на полноту проверки, но никогда не служит источником правил.
+function historyIssue(item: Record<string, unknown>): UnknownReason | undefined {
+	switch (item.type) {
+		case "function_call":
+		case "custom_tool_call": {
+			const args = item.type === "function_call" ? item.arguments : item.input;
+			if (!nonempty(item.call_id) || !nonempty(item.name) || typeof args !== "string") return "invalid-tool-call";
+			break;
+		}
+		case "function_call_output":
+		case "custom_tool_call_output":
+			if (!nonempty(item.call_id) || !validToolOutput(item.output)) return "invalid-tool-output";
+			break;
+		case "reasoning":
+			if (!validReasoning(item)) return "invalid-reasoning";
+			break;
+		case "compaction":
+			if (!nonempty(item.encrypted_content)) return "invalid-compaction";
+			break;
+		case "item_reference": return "response-reference";
+		default: return "unsupported-input-item";
+	}
+}
+
+function inspectResponses(payload: Record<string, unknown>, rules: string): Evidence {
+	const { instructions, input } = payload;
+	if (instructions !== undefined && typeof instructions !== "string") return unknown("invalid-instructions");
+	if ("input" in payload && !nonempty(payload.model)) return unknown("invalid-model");
+	let copies = countCopies(instructions ?? "", rules);
+	if (typeof input === "string" || (!("input" in payload) && instructions !== undefined)) return { kind: "known", copies };
+	if (!Array.isArray(input)) return unknown("invalid-input");
+	for (const item of input) {
+		if (!record(item)) return unknown("invalid-input");
+		if (!("role" in item)) {
+			const issue = historyIssue(item);
+			if (issue) return unknown(issue);
+			continue;
+		}
+		if ("type" in item && item.type !== "message") return unknown("unsupported-input-item");
+		if (item.role === "system" || item.role === "developer") {
+			const count = countResponseText(item.content, rules);
+			if (count === undefined) return unknown("invalid-system-content");
+			copies += count;
+		} else if (item.role === "user" || item.role === "assistant") {
+			if (typeof item.content !== "string" && !Array.isArray(item.content)) return unknown("invalid-messages");
+		} else return unknown("unsupported-role");
+	}
+	return { kind: "known", copies };
 }
 
 export function inspectPayload(payload: unknown, rules: string | undefined): Evidence {
 	if (!rules?.trim()) return unknown("rules-unavailable");
-	if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return unknown("unsupported-format");
+	if (!record(payload)) return unknown("unsupported-format");
 	const responses = "instructions" in payload || "input" in payload;
 	if (responses && ("messages" in payload || "system" in payload)) return unknown("ambiguous-format");
-	if (("partial" in payload && payload.partial === true) || ("previous_response_id" in payload && payload.previous_response_id != null)) return unknown("incomplete-payload");
-	if (responses) {
-		let copies = 0;
-		if ("input" in payload) {
-			if (!("model" in payload) || typeof payload.model !== "string") return unknown("incomplete-payload");
-			const count = inspectInput(payload.input, rules);
-			if (count === undefined) return unknown("incomplete-payload");
-			copies = count;
-		}
-		const instructions = "instructions" in payload ? payload.instructions : undefined;
-		if (instructions !== undefined && typeof instructions !== "string") return unknown("incomplete-payload");
-		if (instructions === undefined && !("input" in payload)) return unknown("incomplete-payload");
-		return { kind: "known", copies: copies + countCopies(instructions ?? "", rules) };
-	}
+	if (payload.partial === true) return unknown("partial-payload");
+	if (payload.previous_response_id != null || payload.conversation != null) return unknown("response-reference");
+	if (responses) return inspectResponses(payload, rules);
 	if (!("messages" in payload)) {
-		if ("system" in payload || "model" in payload) return unknown("incomplete-payload");
+		if ("system" in payload || "model" in payload) return unknown("invalid-messages");
 		return unknown("unsupported-format");
 	}
-	if (!("model" in payload) || typeof payload.model !== "string" || !Array.isArray(payload.messages) || payload.messages.length === 0) return unknown("incomplete-payload");
+	if (!nonempty(payload.model)) return unknown("invalid-model");
+	if (!Array.isArray(payload.messages) || payload.messages.length === 0) return unknown("invalid-messages");
 	const anthropic = "system" in payload;
 	let copies = 0;
 	if ("system" in payload) {
 		const count = countText(payload.system, rules);
-		if (count === undefined) return unknown("incomplete-payload");
+		if (count === undefined) return unknown("invalid-system-content");
 		copies = count;
 	}
 	for (const message of payload.messages) {
-		if (typeof message !== "object" || message === null || Array.isArray(message)) return unknown("incomplete-payload");
+		if (!record(message)) return unknown("invalid-messages");
 		if (message.role === "system" || message.role === "developer") {
 			if (anthropic) return unknown("ambiguous-format");
 			const count = countText(message.content, rules);
-			if (count === undefined) return unknown("incomplete-payload");
+			if (count === undefined) return unknown("invalid-system-content");
 			copies += count;
 		} else {
-			if (message.role !== "user" && message.role !== "assistant" && message.role !== "tool" && message.role !== "function") return unknown("incomplete-payload");
+			if (message.role !== "user" && message.role !== "assistant" && message.role !== "tool" && message.role !== "function") return unknown("unsupported-role");
 			const toolCall = message.role === "assistant" && (Array.isArray(message.tool_calls) || typeof message.function_call === "object" && message.function_call !== null);
-			if (typeof message.content !== "string" && !Array.isArray(message.content) && !(message.role === "assistant" && (message.content === null || message.content === undefined && toolCall))) return unknown("incomplete-payload");
+			if (typeof message.content !== "string" && !Array.isArray(message.content) && !(message.role === "assistant" && (message.content === null || message.content === undefined && toolCall))) return unknown("invalid-messages");
 		}
 	}
 	return { kind: "known", copies };

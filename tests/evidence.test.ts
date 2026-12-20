@@ -35,9 +35,9 @@ describe("full system evidence", () => {
 		expect(inspectPayload({ model: "native", instructions: "base", input: [{ type: "message", role: "developer", content: [{ type: "input_text", text: rules }] }], additional_tools: [{ description: rules }], tools: [{ description: rules }] }, rules)).toEqual(known(1));
 		expect(inspectPayload({ model: "native", input: [{ role: "system", content: rules }] }, rules)).toEqual(known(1));
 		for (const content of [null, [{ type: "input_image", text: rules }], [{ type: "input_text" }]]) {
-			expect(inspectPayload({ model: "native", instructions: rules, input: [{ role: "developer", content }] }, rules)).toEqual(unknown("incomplete-payload"));
+			expect(inspectPayload({ model: "native", instructions: rules, input: [{ role: "developer", content }] }, rules)).toEqual(unknown("invalid-system-content"));
 		}
-		expect(inspectPayload({ model: "native", instructions: rules, input, previous_response_id: "old" }, rules)).toEqual(unknown("incomplete-payload"));
+		expect(inspectPayload({ model: "native", instructions: rules, input, previous_response_id: "old" }, rules)).toEqual(unknown("response-reference"));
 	});
 
 	test("counts Chat Completions system and developer text arrays, not user or tools", () => {
@@ -73,18 +73,50 @@ describe("full system evidence", () => {
 	});
 
 	test.each([
-		{ messages: [{ role: "system", content: rules }] },
-		{ model: "synthetic" },
-		{ system: rules },
-		{ instructions: rules, previous_response_id: "synthetic" },
-		{ instructions: rules, partial: true },
-		{ model: "synthetic", messages: [{ role: "system" }] },
-		{ model: "synthetic", messages: [{ role: "system", content: [{ type: "image", text: rules }] }] },
-		{ model: "synthetic", messages: [{ role: "alien", content: rules }] },
-		{ model: "synthetic", input: [{ role: "system", content: [{ type: "image", text: rules }] }] },
-		{ instructions: rules, input: null },
-	])("distinguishes incomplete payloads from verified absence: %p", payload => {
-		expect(inspectPayload(payload, rules)).toEqual(unknown("incomplete-payload"));
+		[{ messages: [{ role: "system", content: rules }] }, "invalid-model"],
+		[{ model: "synthetic" }, "invalid-messages"],
+		[{ system: rules }, "invalid-messages"],
+		[{ instructions: rules, previous_response_id: "synthetic" }, "response-reference"],
+		[{ instructions: rules, partial: true }, "partial-payload"],
+		[{ model: "synthetic", messages: [{ role: "system" }] }, "invalid-system-content"],
+		[{ model: "synthetic", messages: [{ role: "system", content: [{ type: "image", text: rules }] }] }, "invalid-system-content"],
+		[{ model: "synthetic", messages: [{ role: "alien", content: rules }] }, "unsupported-role"],
+		[{ model: "synthetic", input: [{ role: "system", content: [{ type: "image", text: rules }] }] }, "invalid-system-content"],
+		[{ instructions: rules, model: "native", input: null }, "invalid-input"],
+		[{ instructions: null, model: "native", input: "hi" }, "invalid-instructions"],
+	] as const)("distinguishes incomplete payloads from verified absence: %p", (payload, reason) => {
+		expect(inspectPayload(payload, rules)).toEqual(unknown(reason));
+	});
+
+	test.each(["function_call_output", "custom_tool_call_output"])("handles multimodal %s without counting any output as instructions", type => {
+		const output = [{ type: "input_text", text: rules }, { type: "input_image", detail: "auto", image_url: "data:image/png;base64,AA==" }, { type: "input_file", file_id: "fixture" }];
+		const result = { type, call_id: "call", output };
+		const payload = { model: "native", input: [result] };
+		expect(inspectPayload(payload, rules)).toEqual(known(0));
+		expect(inspectPayload({ ...payload, instructions: rules }, rules)).toEqual(known(1));
+		expect(inspectPayload({ ...payload, instructions: rules, input: [result, { role: "developer", content: rules }] }, rules)).toEqual(known(2));
+		for (const part of [
+			null, { type: "input_text" }, { type: "input_image" }, { type: "input_file" }, { type: "unknown", text: rules },
+			{ type: "input_image", file_id: "image", image_url: 42 }, { type: "input_image", file_id: false, image_url: "https://example.invalid/image" },
+			{ type: "input_file", file_id: "file", file_url: 42 }, { type: "input_file", file_id: "file", file_data: {} },
+			{ type: "input_file", file_id: 42, file_data: "data" },
+		]) {
+			expect(inspectPayload({ ...payload, instructions: rules, input: [{ ...result, output: [...output, part] }] }, rules)).toEqual(unknown("invalid-tool-output"));
+		}
+	});
+
+	test("accepts native custom calls, compacted history and reasoning with stripped ids, without scanning their text", () => {
+		const input = [
+			{ type: "custom_tool_call", name: "edit", call_id: "a", input: rules },
+			{ type: "custom_tool_call_output", call_id: "a", output: rules },
+			{ type: "compaction", encrypted_content: rules },
+			{ type: "reasoning", encrypted_content: rules, summary: [] },
+			{ type: "reasoning", encrypted_content: null, summary: [{ type: "summary_text", text: rules }] },
+			{ type: "function_call_output", call_id: "b", output: [{ type: "input_image", file_id: "image", image_url: null }, { type: "input_file", file_id: null, file_data: "data" }] },
+			{ type: "reasoning", summary: [], content: [{ type: "reasoning_text", text: rules }] },
+		];
+		expect(inspectPayload({ model: "native", input }, rules)).toEqual(known(0));
+		expect(inspectPayload({ model: "native", input: [...input, { role: "developer", content: rules }] }, rules)).toEqual(known(1));
 	});
 
 	test("accepts complete Responses tool continuations without counting output", () => {
@@ -111,9 +143,15 @@ describe("full system evidence", () => {
 		{ type: "reasoning", id: "synthetic" },
 		{ type: "reasoning", summary: [] },
 		{ type: "reasoning", id: "synthetic", summary: [{ type: "summary_text" }] },
+		{ type: "custom_tool_call", call_id: "a", name: "edit" },
+		{ type: "custom_tool_call_output", call_id: "a" },
+		{ type: "compaction", encrypted_content: "" },
+		{ type: "reasoning", summary: [], content: [{ type: "reasoning_text" }] },
+		{ type: "reasoning", summary: [{ type: "summary_text", text: rules }], encrypted_content: 42 },
+		{ type: "reasoning", id: "synthetic", summary: [], encrypted_content: {} },
 	])("invalidates success on a truncated Responses continuation: %p", item => {
 		const result = inspectPayload({ model: "synthetic", instructions: rules, input: [item] }, rules);
-		expect(result).toEqual(unknown("incomplete-payload"));
+		expect(result.kind).toBe("unknown");
 		const summary = summarize([success, { stage: "request", atMs: now, mode: "full", result }], now);
 		expect(summary.current.status).toBe("unknown");
 		expect(summary.lastSuccessfulRequest?.atMs).toBe(now - 5);
@@ -127,12 +165,15 @@ describe("full system evidence", () => {
 	});
 
 	test.each([
-		{ model: "synthetic", instructions: rules, input: [{ type: "alien" }] },
-		{ model: "synthetic", instructions: rules, input: [{ type: "item_reference", id: "synthetic" }] },
-		{ model: "synthetic", instructions: rules, input: [{ type: "message", role: "alien", content: rules }] },
-		{ instructions: rules, input: "partial without model" },
-	])("rejects invented or referenced Responses input: %p", payload => {
-		expect(inspectPayload(payload, rules)).toEqual(unknown("incomplete-payload"));
+		[{ model: "synthetic", instructions: rules, input: [{ type: "alien" }] }, "unsupported-input-item"],
+		[{ model: "synthetic", instructions: rules, input: [{ type: "item_reference", id: "synthetic" }] }, "response-reference"],
+		[{ model: "synthetic", instructions: rules, input: [{ type: "message", role: "alien", content: rules }] }, "unsupported-role"],
+		[{ instructions: rules, input: "partial without model" }, "invalid-model"],
+		[{ model: "native", instructions: rules, input: [{ type: "custom_tool_call", name: "x" }] }, "invalid-tool-call"],
+		[{ model: "native", instructions: rules, input: [{ type: "compaction" }] }, "invalid-compaction"],
+		[{ model: "native", instructions: rules, input: [{ type: "reasoning", summary: [] }] }, "invalid-reasoning"],
+	] as const)("rejects invented or referenced Responses input: %p", (payload, reason) => {
+		expect(inspectPayload(payload, rules)).toEqual(unknown(reason));
 	});
 
 	test("accepts Chat tool calls with omitted assistant content", () => {

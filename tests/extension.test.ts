@@ -116,6 +116,22 @@ test("doctor and read-only tool share scoped data without messages or mode entri
  await h.event("session_shutdown");
 });
 
+test("doctor and the tool explain malformed tool output without exposing the payload", async () => {
+ const directory = await mkdtemp(join(tmpdir(), "ponytail-output-")); temporary.push(directory);
+ const h = await host({ profile: directory }); h.session("output", join(directory, "session.jsonl"));
+ await h.event("session_start"); const rules = (await h.prompt())[1]; await h.startTurn();
+ const output = [{ type: "PRIVATE_MARKER" }];
+ await h.event("before_provider_request", { payload: { model: "native", instructions: rules, input: [{ type: "function_call_output", call_id: "x", output }] } });
+ await h.event("agent_end"); await h.command("doctor");
+ expect(h.notices.at(-1)!.text).toContain("Reason: invalid-tool-output");
+ await h.reload();
+ const report = await h.diagnostics();
+ expect(report.details.history.window.latest.request.result).toEqual({ kind: "unknown", reason: "invalid-tool-output" });
+ expect(JSON.stringify(report)).not.toContain("PRIVATE_MARKER");
+ await h.event("session_shutdown");
+ expect((await readFile(join(directory, "ponytail-diagnostics/history.sqlite"))).includes(Buffer.from("PRIVATE_MARKER"))).toBe(false);
+});
+
 // Генерация заголовка во время ответа и обработка контекста перед agent_end не открывают ход.
 test("a title request and a trailing context cannot replace the last primary request", async () => {
  const h = await host(); await h.event("session_start");
