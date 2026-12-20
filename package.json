@@ -1,6 +1,6 @@
 {
   "name": "@yarikmix/omp-ponytail",
-  "version": "5.4.0-omp.1",
+  "version": "5.4.0-omp.2",
   "private": true,
   "type": "module",
   "description": "Native OMP Ponytail: the smallest complete change",
