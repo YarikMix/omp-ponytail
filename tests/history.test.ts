@@ -158,6 +158,45 @@ describe("private seven-day history", () => {
 		expect(existsSync(join(root, "ponytail-diagnostics"))).toBe(false);
 	});
 
+	test("unavailable storage retains scoped facts across close and reopen without crossing profile session or run", () => {
+		const root = join(profile(), "missing-profile");
+		let now = start;
+		const first = open(root, () => now);
+		first.record(self, request());
+		first.record(child("silent"), { atMs: start, mode: "full", stage: "spawn", result: { kind: "confirmed" } });
+		first.close();
+		const resumed = open(root, () => now);
+		expect(resumed.snapshot(self).current.current.status).toBe("verified");
+		expect(resumed.snapshot(self).agents[0].coverage).toBe("no-observations");
+		open(root).record(child("silent"), request(start, 0));
+		expect(resumed.snapshot(self).agents[0].current.current.status).toBe("missing");
+		expect(open(root).snapshot({ ...self, sessionId: "B" }).agents).toEqual([]);
+		expect(open(join(profile(), "missing-profile")).snapshot(self).window.counts.request).toBe(0);
+		expect(open(root).snapshot({ ...self, runId: "another-run" }).current.counts.request).toBe(0);
+		now += 168 * hour;
+		expect(resumed.snapshot(self).window.counts.request).toBe(0);
+		expect(resumed.snapshot(self).agents).toEqual([]);
+	});
+
+	test("recovered disk does not hide or replay facts that could only be retained in memory", () => {
+		const root = join(profile(), "temporarily-missing");
+		const first = open(root);
+		first.record(self, request(start, 0));
+		first.record(child("silent"), { atMs: start, mode: "full", stage: "spawn", result: { kind: "confirmed" } });
+		first.close(); mkdirSync(root);
+		const recovered = open(root);
+		recovered.record(self, request());
+		for (let index = 0; index < 2; index++) {
+			const snapshot = recovered.snapshot(self);
+			expect(snapshot.window.counts.request).toBe(2);
+			expect(snapshot.current.current.status).toBe("verified");
+			expect(snapshot.agents[0].coverage).toBe("no-observations");
+			expect(snapshot.complete).toBe(false);
+		}
+		using db = sql(root);
+		expect(db.query("SELECT count(*) AS n FROM events").get()).toEqual({ n: 1 });
+	});
+
 	test("a busy database falls back immediately with current facts and no replay duplicates", () => {
 		const root = profile();
 		const h = open(root);

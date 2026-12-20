@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { DiagnosticsSnapshot } from "../extensions/diagnostics";
+import { formatDoctor, formatStatus, type DiagnosticsSnapshot } from "../extensions/diagnostics";
 
 const root = new URL("../", import.meta.url);
 const names = ["ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-help"];
@@ -12,7 +13,7 @@ type Delivery = { deliverAs: "followUp" } | undefined;
 type Command = { handler: (args: string, ctx: unknown) => Promise<void>; getArgumentCompletions: (prefix: string) => { value: string }[] };
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
-async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean; mode?: "rpc" | "print"; prepareDelivery?: () => Promise<void> } = {}) {
+async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean; isolated?: boolean; profile?: string; mode?: "rpc" | "print"; prepareDelivery?: () => Promise<void> } = {}) {
  let base = root;
  if (options.isolated) {
   const dir = await mkdtemp(join(tmpdir(), "omp-ponytail-"));
@@ -26,6 +27,7 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
  const tools = new Map<string, { approval: string; execute(...args: unknown[]): Promise<{ details: DiagnosticsSnapshot; content: { text: string }[] }> }>();
  const statusWrites: (string | undefined)[] = [];
  let effectivePrompt: string[] = [];
+ let session: { id: string; file?: string } = { id: randomUUID() };
  const commands = new Map<string, Command>();
  const history: { type: string; customType: string; data: unknown }[] = [];
  const messages: { content: string; options: Delivery }[] = [];
@@ -40,11 +42,12 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
   ui: { notify(text: string, type: string) { notices.push({ text, type }); }, setStatus(key: string, text: string | undefined) { statuses.set(key, text); statusWrites.push(text); } },
   agent: { kind: "main", id: "Main", name: "Main", depth: 0 },
   getSystemPrompt: () => effectivePrompt,
-  sessionManager: { getBranch: () => branch, getSessionFile: () => undefined, getHeader: () => ({ id: "test" }), getSessionId: () => "test" },
+  sessionManager: { getBranch: () => branch, getSessionFile: (): string | undefined => session.file, getHeader: () => ({ id: session.id }), getSessionId: () => session.id },
   isIdle: () => options.idle !== false,
   skills: names.map(name => ({ name, description: "fixture", filePath: new URL(`skills/${name}/SKILL.md`, base).pathname, baseDir: new URL(`skills/${name}/`, base).pathname, source: "fixture" })),
  };
  const api = {
+  pi: { getAgentDir: () => options.profile },
   on(name: string, handler: Function) { events.set(name, handler); },
   registerCommand(name: string, command: Command) { commands.set(name, command); },
   zod: { object: () => ({ strict() { return this; } }) },
@@ -57,8 +60,10 @@ async function host(options: { branch?: unknown[]; ui?: boolean; idle?: boolean;
  module.default(api);
  return { ctx, history, messages, notices, statuses, statusWrites, commands, tools, base,
   attempts: () => attempts, reject() { rejected = true; }, branch(value: unknown[]) { branch = value; },
+  session(id: string, file?: string) { session = { id, file }; },
+  async reload() { await events.get("session_shutdown")?.({}, ctx); module.default(api); await events.get("session_start")?.({}, ctx); },
   async event(name: string, value: unknown = {}) { return await events.get(name)?.(value, ctx); },
-  async prompt(systemPrompt = ["foreign prefix"]) { effectivePrompt = (await events.get("before_agent_start")!({ systemPrompt, reason: "prompt" }, ctx))?.systemPrompt ?? systemPrompt; return effectivePrompt; },
+  async prompt(systemPrompt = ["foreign prefix"]) { effectivePrompt = (await events.get("before_agent_start")!({ systemPrompt, reason: "prompt" }, ctx))?.systemPrompt ?? systemPrompt; await events.get("agent_start")?.({}, ctx); return effectivePrompt; },
   async diagnostics(params = {}) { return await tools.get("ponytail_diagnostics")?.execute("test", params, undefined, undefined, ctx); },
   async command(args: string, name = "ponytail") { await commands.get(name)!.handler(args, ctx); },
  };
@@ -106,6 +111,73 @@ test("doctor and read-only tool share scoped data without messages or mode entri
  await expect(h.diagnostics({ sessionId: "other" })).rejects.toThrow();
  expect(h.history).toEqual([]); expect(h.messages).toEqual([]); expect(h.attempts()).toBe(0);
  await h.event("session_shutdown");
+});
+
+// Фоновый запрос после agent_end не относится к завершившемуся основному циклу.
+test("idle side context and missing duplicate payloads cannot replace primary evidence", async () => {
+ const h = await host(); await h.event("session_start");
+ const rules = (await h.prompt())[1]; await h.event("context");
+ await h.event("before_provider_request", { payload: { instructions: rules } }); await h.event("agent_end");
+ const before = (await h.diagnostics()).details.history.current;
+ const writes = h.statusWrites.length;
+ for (const payload of [{ instructions: "" }, { instructions: rules + rules }, { alien: rules }]) {
+  await h.event("context"); await h.event("before_provider_request", { payload });
+ }
+ expect(h.statusWrites).toHaveLength(writes);
+ expect(h.statuses.get("ponytail")).toContain("Full ×1");
+ expect((await h.diagnostics()).details.history.current).toEqual(before);
+ await h.prompt(); await h.event("context");
+ await h.event("before_provider_request", { payload: { alien: rules } }); await h.event("agent_end");
+ expect(h.statuses.get("ponytail")).toContain("Full ?");
+});
+
+test("memory child warnings survive A B A and reload while off hides the entire footer", async () => {
+ const directory = await mkdtemp(join(tmpdir(), "ponytail-unavailable-")); temporary.push(directory);
+ const h = await host({ profile: join(directory, "missing-profile") });
+ h.session("A", join(directory, "A.jsonl")); await h.event("session_start");
+ const launch = { type: "tool_result", toolName: "task", details: { results: [{ id: "Silent", agent: "sdd-implementer", requests: 1 }] } };
+ await h.event("tool_result", launch);
+ expect(h.statuses.get("ponytail")).toContain("SDD ?1");
+ expect((await h.diagnostics()).details.history.availability).toBe("memory");
+ expect((await h.diagnostics()).details.history.complete).toBe(false);
+ await h.event("tool_result", { type: "tool_result", toolName: "task", details: { results: [{ id: "Unconfirmed", agent: "sdd-reviewer", requests: 0 }] } });
+ expect((await h.diagnostics()).details.coverageComplete).toBe(false);
+ h.session("B", join(directory, "B.jsonl")); await h.event("session_switch");
+ expect((await h.diagnostics()).details.history.agents).toEqual([]);
+ h.session("A", join(directory, "A.jsonl")); await h.event("session_switch");
+ expect(h.statuses.get("ponytail")).toContain("SDD ?1");
+ expect((await h.diagnostics()).details.coverageComplete).toBe(false);
+ await h.reload(); expect(h.statuses.get("ponytail")).toContain("SDD ?1");
+ expect((await h.diagnostics()).details.coverageComplete).toBe(false);
+ await h.event("tool_result", launch);
+ const current = (await h.diagnostics()).details.history.agents;
+ expect(current).toHaveLength(1); expect(current[0].current.counts.spawn).toBe(1);
+ await h.command("off"); expect(h.statuses.get("ponytail")).toBeUndefined();
+ expect((await h.diagnostics()).details.history.agents[0].coverage).toBe("no-observations");
+ await h.command("doctor"); expect(h.notices.at(-1)!.text).toContain("sdd-implementer");
+});
+
+test("unsaved sessions remain separate and recover only their own volatile history", async () => {
+ const h = await host(); h.session("volatile-A"); await h.event("session_start");
+ const rules = (await h.prompt())[1]; await h.event("context");
+ await h.event("before_provider_request", { payload: { instructions: rules } }); await h.event("agent_end");
+ h.session("volatile-B"); await h.event("session_switch");
+ expect((await h.diagnostics()).details.history.window.counts.request).toBe(0);
+ h.session("volatile-A"); await h.event("session_switch");
+ expect((await h.diagnostics()).details.history.window.counts.request).toBe(1);
+});
+
+test("off hides child problem and unknown counters without hiding doctor evidence", async () => {
+ const h = await host(); await h.event("session_start");
+ const snapshot = (await h.diagnostics()).details;
+ const unknown = structuredClone(snapshot.history.current);
+ const missing = structuredClone(unknown);
+ missing.current = { status: "missing", observation: { stage: "request", atMs: Date.now(), mode: "full", result: { kind: "known", copies: 0 } } };
+ snapshot.history.agents = [{ agentId: "a", role: "sdd-implementer", coverage: "observed", window: missing, current: missing }, { agentId: "b", role: "sdd-reviewer", coverage: "no-observations", window: unknown, current: unknown }];
+ snapshot.mode = "off";
+ expect(formatStatus(snapshot)).toBeUndefined();
+ expect(formatDoctor(snapshot)).toContain("sdd-implementer"); expect(formatDoctor(snapshot)).toContain("Full !0");
+ expect(formatDoctor(snapshot)).toContain("no-observations");
 });
 
 test("mode changes and restoration never inflate actual preparation hook counts", async () => {

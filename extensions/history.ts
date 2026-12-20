@@ -40,6 +40,29 @@ const ttlMs = 168 * 3_600_000;
 const limit = 10_000;
 type Identity = { session: string; run: string; agent: string; parent: string | null; role: Role };
 type Entry = Identity & { id: string; observation: Observation };
+type MemoryEntry = Entry & { group: string; persisted: boolean; sequence: number };
+interface ProcessMemory { entries: Map<string, MemoryEntry>; truncated: Map<string, number>; sequence: number; overflowAtMs?: number }
+const memoryKey = Symbol.for("ponytail.diagnostics.memory.v1");
+const processState = globalThis as typeof globalThis & { [memoryKey]?: ProcessMemory };
+// Соединения закрываются при переключении и /reload; обезличенные факты живут до TTL.
+const memory = processState[memoryKey] ??= { entries: new Map(), truncated: new Map(), sequence: 0 };
+function memorySession(group: string, key: Identity): string {
+	return historyId(`${group}:${key.session}:${key.run}`);
+}
+function pruneMemory(atMs: number): void {
+	for (const [id, entry] of memory.entries) if (entry.observation.atMs <= atMs - ttlMs) memory.entries.delete(id);
+	for (const [id, at] of memory.truncated) if (at <= atMs - ttlMs) memory.truncated.delete(id);
+	if (memory.overflowAtMs !== undefined && memory.overflowAtMs <= atMs - ttlMs) memory.overflowAtMs = undefined;
+	while (memory.entries.size > limit) {
+		const [id, entry] = memory.entries.entries().next().value!;
+		memory.entries.delete(id);
+		memory.truncated.set(memorySession(entry.group, entry), atMs);
+	}
+	while (memory.truncated.size > limit) {
+		memory.truncated.delete(memory.truncated.keys().next().value!);
+		memory.overflowAtMs = atMs;
+	}
+}
 const tableSql = "CREATE TABLE events (id TEXT PRIMARY KEY, version INTEGER NOT NULL, package TEXT NOT NULL, session TEXT NOT NULL, run TEXT NOT NULL, agent TEXT NOT NULL, parent TEXT, role TEXT NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, stage TEXT NOT NULL, kind TEXT NOT NULL, copies INTEGER, reason TEXT)";
 const indexes = [
 	"CREATE INDEX events_agent_time ON events (session, agent, at)",
@@ -117,7 +140,7 @@ function cleanObservation(value: Observation): Observation | undefined {
 	if (stage === "spawn" && result.kind === "confirmed") return { atMs, mode, stage, result: { kind: "confirmed" } };
 }
 
-export function openHistory(agentDir: string | undefined, now: () => number): History {
+export function openHistory(agentDir: string | undefined, now: () => number, volatileSessionId?: string): History {
 	let owner: Identity | undefined;
 	let reason: HistoryReason | undefined;
 	let closed = false;
@@ -126,7 +149,7 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 	let guard: (() => void) | undefined;
 	let lastCleanupMs = -Infinity;
 	let schemaVersion: number | undefined;
-	const memory = new Map<string, Entry>();
+	let group = historyId(`profile:${agentDir ?? ""}`);
 	function unavailable(): void {
 		db?.close();
 		db = undefined;
@@ -203,7 +226,10 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 		if (!key) { reason = "invalid-data"; return; }
 		if (!owner) {
 			owner = key;
-			if (!scope.sessionId) reason = "no-session";
+			if (!scope.sessionId) {
+				reason = "no-session";
+				group = historyId(`${group}:${volatileSessionId ?? randomUUID()}`);
+			}
 			else if (!agentDir) reason = "no-profile";
 			initialize();
 		}
@@ -212,8 +238,18 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 	function owned(key: Identity): boolean {
 		return key.session === owner!.session && key.run === owner!.run && key.agent === owner!.agent && key.parent === owner!.parent && key.role === owner!.role;
 	}
-	function prune(atMs: number): void {
-		for (const [id, entry] of memory) if (entry.observation.atMs <= atMs - ttlMs) memory.delete(id);
+	function memoryId(id: string): string { return `${group}:${id}`; }
+	function remember(entry: Entry, persisted: boolean): MemoryEntry {
+		let fact = memory.entries.get(memoryId(entry.id));
+		if (!fact) {
+			fact = { ...entry, group, persisted, sequence: memory.sequence++ };
+			memory.entries.set(memoryId(entry.id), fact);
+		} else if (persisted) fact.persisted = true;
+		return fact;
+	}
+	function visible(entry: MemoryEntry, key: Identity): boolean {
+		return entry.group === group && entry.session === key.session && entry.run === key.run &&
+			(entry.agent === key.agent || key.role === "main" && entry.parent === key.agent && entry.role.startsWith("sdd-"));
 	}
 	return {
 		record(scope, observation) {
@@ -224,11 +260,11 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 			const clean = cleanObservation(observation);
 			if (!clean) { reason = "invalid-data"; return; }
 			const atMs = now();
-			prune(atMs);
+			pruneMemory(atMs);
 			if (clean.atMs <= atMs - ttlMs || clean.atMs > atMs) return;
 			const id = randomUUID();
-			memory.set(id, { ...key, id, observation: clean });
-			if (memory.size > limit) { memory.delete(memory.keys().next().value!); reason = "limit"; }
+			const fact = remember({ ...key, id, observation: clean }, false);
+			if (memory.entries.size > limit) pruneMemory(atMs);
 			if (db) try {
 				cleanup(atMs);
 				guard!();
@@ -237,6 +273,7 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 					const result = clean.result;
 					db!.query("INSERT INTO events (id, version, package, session, run, agent, parent, role, at, mode, stage, kind, copies, reason) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, packageVersion, key.session, key.run, key.agent, key.parent, key.role, clean.atMs, clean.mode, clean.stage, result.kind, result.kind === "known" ? result.copies : null, result.kind === "unknown" ? result.reason : null);
 				}).immediate();
+				fact.persisted = true;
 			} catch { unavailable(); }
 		},
 		snapshot(scope) {
@@ -244,7 +281,7 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 			const key = bind(scope);
 			const empty = (): HistorySnapshot => ({ availability: "memory", complete: false, reason: "scope-mismatch", window: summarize([], atMs), current: summarize([], atMs), agents: [] });
 			if (!key || !owned(key)) return empty();
-			prune(atMs);
+			pruneMemory(atMs);
 			const merged = new Map<string, Entry>();
 			let truncated = false;
 			if (db) try {
@@ -260,18 +297,23 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 					const entry = readRow(row);
 					if (!entry) { reason = "invalid-data"; continue; }
 					merged.set(entry.id, entry);
+					if (entry.run === key.run) remember(entry, true);
 				}
 			} catch { unavailable(); }
-			// Пока диск доступен, память не возвращает вытесненные SQL-лимитом записи.
-			if (!db) for (const [id, entry] of memory) if (!merged.has(id)) merged.set(id, entry);
+			// При доступном диске добавляем лишь несохранённые факты, не обходим SQL-лимит кешем.
+			let unsaved = false;
+			for (const entry of memory.entries.values()) if ((!db || !entry.persisted) && visible(entry, key) && !merged.has(entry.id)) {
+				merged.set(entry.id, entry);
+				if (!entry.persisted) unsaved = true;
+			}
 			if (merged.size > limit) {
 				truncated = true;
 				while (merged.size > limit) merged.delete(merged.keys().next().value!);
 			}
 			const entries = [...merged.values()];
-			// При отказе диска сохраняем уже прочитанные факты текущего запуска в порядке записи.
-			memory.clear();
-			for (const entry of entries) if (entry.run === key.run) memory.set(entry.id, entry);
+			if (unsaved) entries.sort((a, b) => a.observation.atMs - b.observation.atMs ||
+				(memory.entries.get(memoryId(a.id))?.sequence ?? 0) - (memory.entries.get(memoryId(b.id))?.sequence ?? 0));
+			if (memory.entries.size > limit) pruneMemory(atMs);
 			const own = entries.filter(entry => entry.agent === key.agent);
 			const agents = new Map<string, Entry[]>();
 			if (key.role === "main") for (const entry of entries) {
@@ -281,7 +323,8 @@ export function openHistory(agentDir: string | undefined, now: () => number): Hi
 				agents.set(entry.agent, list);
 			}
 			let snapshotReason = reason;
-			if (truncated) snapshotReason = "limit";
+			if (unsaved && !snapshotReason) snapshotReason = "storage-unavailable";
+			if (truncated || !db && (memory.overflowAtMs !== undefined || memory.truncated.has(memorySession(group, key)))) snapshotReason = "limit";
 			if (closed) snapshotReason = "closed";
 			return {
 				availability: db ? "disk" : "memory", complete: !!db && !snapshotReason,

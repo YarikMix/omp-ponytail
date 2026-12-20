@@ -15,7 +15,13 @@ export default function observe(omp: ExtensionAPI) {
   if (ctx.agent.id === process.env.PONYTAIL_SILENT_AGENT) return;
   record({ type: "session", sessionId: ctx.sessionManager.getSessionId(), header: ctx.sessionManager.getHeader(), sessionFile: ctx.sessionManager.getSessionFile(), scope: scopeFor(ctx), agent: ctx.agent, skills: ctx.skills.map(s => s.name) });
  });
- omp.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, "FOREIGN_EXTENSION_SENTINEL"] }));
+ omp.on("before_agent_start", (event, ctx) => {
+  record({ type: "lifecycle", event: "before_agent_start", sessionId: ctx.sessionManager.getSessionId() });
+  return { systemPrompt: [...event.systemPrompt, "FOREIGN_EXTENSION_SENTINEL"] };
+ });
+ for (const event of ["agent_start", "agent_end"] as const) omp.on(event, (_event, ctx) => {
+  record({ type: "lifecycle", event, sessionId: ctx.sessionManager.getSessionId() });
+ });
  omp.on("context", (event, ctx) => {
   if (ctx.agent.id === process.env.PONYTAIL_SILENT_AGENT) return;
   record({ type: "context", sessionId: ctx.sessionManager.getSessionId(), scope: scopeFor(ctx), agent: ctx.agent, messages: event.messages, systemPrompt: ctx.getSystemPrompt(), skills: ctx.skills.map(s => s.name) });

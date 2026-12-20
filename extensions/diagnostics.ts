@@ -2,10 +2,30 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { isAbsolute } from "node:path";
 import { version } from "../package.json";
 import { scopeFor, confirmedChildren, type AgentScope } from "./agents";
-import { openHistory, type History, type HistorySnapshot } from "./history";
+import { historyId, openHistory, type History, type HistorySnapshot } from "./history";
 import type { Mode, Observation, Status } from "./evidence";
 
 type Untimed<T> = T extends unknown ? Omit<T, "atMs" | "mode"> : never;
+
+type CoverageMemory = { failed: Map<string, number>; overflowAtMs?: number };
+const coverageKey = Symbol.for("ponytail.diagnostics.coverage.v1");
+const processState = globalThis as typeof globalThis & { [coverageKey]?: CoverageMemory };
+const coverage = processState[coverageKey] ??= { failed: new Map() };
+const ttlMs = 168 * 3_600_000;
+function coverageComplete(key: string, now: number): boolean {
+ const at = coverage.failed.get(key);
+ if (at !== undefined && at <= now - ttlMs) coverage.failed.delete(key);
+ if (coverage.overflowAtMs !== undefined && coverage.overflowAtMs <= now - ttlMs) coverage.overflowAtMs = undefined;
+ return !coverage.failed.has(key) && coverage.overflowAtMs === undefined;
+}
+function incompleteCoverage(key: string, now: number): void {
+ for (const [id, at] of coverage.failed) if (at <= now - ttlMs) coverage.failed.delete(id);
+ coverage.failed.set(key, now);
+ if (coverage.failed.size > 10_000) {
+  coverage.failed.delete(coverage.failed.keys().next().value!);
+  coverage.overflowAtMs = now;
+ }
+}
 
 export interface DiagnosticsSnapshot {
  version: string;
@@ -31,9 +51,10 @@ function attention(snapshot: DiagnosticsSnapshot): { problems: number; unknown: 
  return { problems, unknown };
 }
 export function formatStatus(snapshot: DiagnosticsSnapshot): string | undefined {
+ if (snapshot.mode === "off") return undefined;
  const parts: string[] = [];
  const current = snapshot.history.current.current;
- if (snapshot.mode === "full") parts.push(label(current.status, current.observation));
+ parts.push(label(current.status, current.observation));
  const { problems, unknown } = attention(snapshot);
  if (problems) parts.push(`SDD !${problems}`);
  if (unknown) parts.push(`SDD ?${unknown}`);
@@ -77,23 +98,22 @@ export function formatDoctor(snapshot: DiagnosticsSnapshot): string {
  return lines.join("\n");
 }
 
-export function createDiagnostics(state: () => { mode: Mode; rulesAvailable: boolean }) {
+export function createDiagnostics(state: () => { mode: Mode; rulesAvailable: boolean }, activeProfile: () => string | undefined) {
  let history: History | undefined;
  let scope: AgentScope | undefined;
- let coverageComplete = true;
- const launches = new Set<string>();
- function bind(ctx: ExtensionContext): { history: History; scope: AgentScope } {
+ let scopeKey: string | undefined;
+ function bind(ctx: ExtensionContext): { history: History; scope: AgentScope; key: string } {
   const next = scopeFor(ctx);
-  if (!scope || scope.sessionId !== next.sessionId || scope.agentId !== next.agentId) {
+  // Профиль разрешает сам хост; даже несохранённые сессии имеют отдельный ID хоста.
+  const profile = activeProfile();
+  const nextKey = historyId(JSON.stringify([profile, next, ctx.sessionManager.getSessionId()]));
+  if (scopeKey !== nextKey) {
    history?.close();
-   // Без уверенно выбранного активного профиля остаёмся только в памяти.
-   const profile = process.env.PI_CODING_AGENT_DIR;
-   history = openHistory(profile && isAbsolute(profile) ? profile : undefined, Date.now);
+   history = openHistory(profile && isAbsolute(profile) ? profile : undefined, Date.now, ctx.sessionManager.getSessionId());
    scope = next;
-   coverageComplete = true;
-   launches.clear();
+   scopeKey = nextKey;
   }
-  return { history: history!, scope };
+  return { history: history!, scope: scope!, key: nextKey };
  }
  function record(ctx: ExtensionContext, observation: Untimed<Observation>) {
   const bound = bind(ctx);
@@ -101,7 +121,7 @@ export function createDiagnostics(state: () => { mode: Mode; rulesAvailable: boo
  }
  function snapshot(ctx: ExtensionContext): DiagnosticsSnapshot {
   const bound = bind(ctx);
-  return { version, ...state(), linkReason: bound.scope.linkReason, coverageComplete, history: bound.history.snapshot(bound.scope) };
+  return { version, ...state(), linkReason: bound.scope.linkReason, coverageComplete: coverageComplete(bound.key, Date.now()), history: bound.history.snapshot(bound.scope) };
  }
  return {
   record,
@@ -110,13 +130,13 @@ export function createDiagnostics(state: () => { mode: Mode; rulesAvailable: boo
   children(event: unknown, ctx: ExtensionContext) {
    const bound = bind(ctx);
    const children = confirmedChildren(event, ctx);
-   if (!children.complete) coverageComplete = false;
+   if (!children.complete) incompleteCoverage(bound.key, Date.now());
+   const observed = children.length ? bound.history.snapshot(bound.scope).agents : [];
    for (const child of children) {
-    if (launches.has(child.scope.agentId)) continue;
-    launches.add(child.scope.agentId);
+    if (observed.some(agent => agent.agentId === historyId(child.scope.agentId) && agent.current.counts.spawn > 0)) continue;
     bound.history.record(child.scope, { atMs: Date.now(), mode: "full", stage: "spawn", result: { kind: "confirmed" } });
    }
   },
-  close() { history?.close(); history = undefined; scope = undefined; },
+  close() { history?.close(); history = undefined; scope = undefined; scopeKey = undefined; },
  };
 }

@@ -11,7 +11,8 @@ export default function ponytail(omp: ExtensionAPI): void {
  let enabled = true;
  let rules: string | undefined;
  let requestObserved = false;
- const diagnostics = createDiagnostics(() => ({ mode: enabled ? "full" : "off", rulesAvailable: rules !== undefined }));
+ let primaryActive = false;
+ const diagnostics = createDiagnostics(() => ({ mode: enabled ? "full" : "off", rulesAvailable: rules !== undefined }), () => omp.pi.getAgentDir());
 
  function notify(ctx: ExtensionContext, message: string, type: "info" | "error" = "info") {
   if (ctx.hasUI) ctx.ui.notify(message, type);
@@ -49,6 +50,7 @@ export default function ponytail(omp: ExtensionAPI): void {
   omp.on(event, async (_event, ctx) => {
    enabled = isEnabled(ctx.sessionManager.getBranch());
    requestObserved = false;
+   primaryActive = false;
    if (enabled) await loadRules(ctx);
    else availability(ctx);
    status(ctx);
@@ -70,22 +72,27 @@ export default function ponytail(omp: ExtensionAPI): void {
   return { systemPrompt: enabled && rules ? [...systemPrompt, rules] : systemPrompt };
  });
 
+ omp.on("agent_start", () => { primaryActive = true; requestObserved = false; });
  omp.on("context", (_event, ctx) => {
+  if (!primaryActive) return;
   requestObserved = false;
   diagnostics.record(ctx, { stage: "context", result: inspectContext(ctx.getSystemPrompt(), rules) });
   status(ctx);
  });
  omp.on("before_provider_request", (event, ctx) => {
+  if (!primaryActive) return;
   requestObserved = true;
   diagnostics.record(ctx, { stage: "request", result: inspectPayload(event.payload, rules) });
   status(ctx);
  });
  omp.on("agent_end", (_event, ctx) => {
+  if (!primaryActive) return;
+  primaryActive = false;
   if (!requestObserved) diagnostics.record(ctx, { stage: "request", result: { kind: "unknown", reason: "transport-unobserved" } });
   status(ctx);
  });
  omp.on("tool_result", (event, ctx) => { diagnostics.children(event, ctx); status(ctx); });
- omp.on("session_shutdown", () => { diagnostics.close(); });
+ omp.on("session_shutdown", () => { primaryActive = false; diagnostics.close(); });
 
  omp.registerTool({
   name: "ponytail_diagnostics", label: "Ponytail diagnostics",

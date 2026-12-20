@@ -89,7 +89,7 @@ class Client {
  }
 }
 
-type Profile = { home: string; cwd: string; env: Record<string, string>; observations: string };
+type Profile = { home: string; cwd: string; agent: string; env: Record<string, string>; observations: string };
 async function run(profile: Profile, args: string[]) {
  if (!omp) throw new Error("OMP 19.8.4 not found; set absolute OMP_BIN");
  const proc = Bun.spawn([omp, ...args], { cwd: profile.cwd, env: profile.env, stdout: "pipe", stderr: "pipe" });
@@ -97,13 +97,14 @@ async function run(profile: Profile, args: string[]) {
  if (exit !== 0) throw new Error(`${args.join(" ")}: exit ${exit}\n${stdout}\n${stderr}`);
  return stdout;
 }
-async function profile(withSuperpowers = false, withPackage = false, silentChild = false) {
+async function profile(withSuperpowers = false, withPackage = false, silentChild = false, defaultProfile = false) {
  const dir = await mkdtemp(join(tmpdir(), "ponytail-real-omp-")); temporary.push(dir);
  const home = join(dir, "home"), cwd = join(dir, "work"), config = join(home, ".omp"), agent = join(config, "agent");
  await Promise.all([mkdir(agent, { recursive: true }), mkdir(cwd)]);
  const observations = join(dir, "observations.jsonl"); await writeFile(observations, "");
- const env = { HOME: home, PATH: `${dirname(omp ?? "/missing/omp")}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, PI_CONFIG_DIR: config, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: dir, PONYTAIL_OBSERVATIONS: observations, NO_COLOR: "1", TERM: "dumb" };
- const p = { home, cwd, env, observations };
+ const env: Record<string, string> = { HOME: home, PATH: `${dirname(omp ?? "/missing/omp")}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, PI_CONFIG_DIR: config, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: dir, PONYTAIL_OBSERVATIONS: observations, NO_COLOR: "1", TERM: "dumb" };
+ if (defaultProfile) for (const key of ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) delete env[key];
+ const p = { home, cwd, agent, env, observations };
  expect((await run(p, ["--version"])).trim()).toBe(devHost ? "omp/19.8.6" : "omp/19.8.4");
  await writeFile(join(agent, "config.yml"), "offline: true\nmodelRoles:\n  default: ponytail-fixture/scripted\n  task: ponytail-fixture/scripted\n  slow: ponytail-fixture/scripted\nadvisor:\n  enabled: false\ntask:\n  prewalk: false\n  batch: true\n");
  if (withSuperpowers) {
@@ -181,6 +182,9 @@ test("diagnostics native provider hook proves lost duplicate unknown and leaves 
   expect(c.frames.slice(start).filter(f => f.method === "setStatus" && f.statusKey === "ponytail").at(-1)?.statusText).toContain(marker);
  }
  const observed = await observations(p);
+ const firstEnd = observed.findIndex(o => o.type === "lifecycle" && o.event === "agent_end");
+ const firstLoop = observed.slice(0, firstEnd + 1).filter(o => ["lifecycle", "context", "request", "payload"].includes(o.type));
+ expect(firstLoop.map(o => o.event ?? o.type)).toEqual(["before_agent_start", "agent_start", "context", "request", "payload", "agent_end"]);
  const payloads = observed.filter(o => o.type === "payload");
  expect(payloads).toHaveLength(6);
  expect(payloads.every(o => o.unchanged && !o.replacement)).toBe(true);
@@ -198,6 +202,23 @@ test("diagnostics native provider hook proves lost duplicate unknown and leaves 
  expect(entries.filter(e => e.customType === "ponytail-mode")).toEqual([]);
  const database = await readFile(join(p.env.PI_CODING_AGENT_DIR, "ponytail-diagnostics/history.sqlite"));
  for (const marker of ["# Ponytail", "FOREIGN_EXTENSION_SENTINEL", "FIXTURE", '"developer"']) expect(database.includes(Buffer.from(marker))).toBe(false);
+}, 30000);
+
+test("diagnostics clean HOME uses the native default profile on disk and resumes history", async () => {
+ const p = await profile(false, true, false, true); const c = await launch(p);
+ expect(p.env.PI_CODING_AGENT_DIR).toBeUndefined(); expect(p.env.PI_CONFIG_DIR).toBeUndefined();
+ await c.prompt('FIXTURE {"payload":"native"}');
+ const summary = await diagnosticTool(c);
+ expect(summary.history.availability).toBe("disk"); expect(summary.history.complete).toBe(true);
+ expect(summary.history.window.checks.request.known).toBeGreaterThan(0);
+ const path = join(p.agent, "ponytail-diagnostics/history.sqlite");
+ expect((await readFile(path)).length).toBeGreaterThan(0);
+ const file = String((await c.command("get_state")).data!.sessionFile);
+ await c.close(); const resumed = await launch(p, file);
+ const restored = await diagnosticTool(resumed);
+ expect(restored.history.availability).toBe("disk");
+ expect(restored.history.window.checks.request.known).toBe(summary.history.window.checks.request.known);
+ expect(restored.history.current.checks.request.known).toBe(0);
 }, 30000);
 
 test("diagnostics no-session uses memory without creating profile history", async () => {
