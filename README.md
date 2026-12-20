@@ -1,6 +1,6 @@
 # @yarikmix/omp-ponytail
 
-Private native OMP package, version 5.4.0-omp.1. TypeScript runs directly; no build or runtime dependencies. Target host: OMP 19.8.4. The host API is imported as a TypeScript type only and is not installed by this package.
+Private native OMP package, version 5.4.0-omp.2. TypeScript runs directly; no build or runtime dependencies. Target host: OMP 19.8.4. The host API is imported as a TypeScript type only and is not installed by this package.
 
 Adapted from [DietrichGebert/ponytail v5.4.0](https://github.com/DietrichGebert/ponytail/tree/4b36f09c2754e7663f93afe1ee8b79b684e59356), exact SHA 4b36f09c2754e7663f93afe1ee8b79b684e59356, by DietrichGebert. Full upstream MIT is in LICENSE.
 

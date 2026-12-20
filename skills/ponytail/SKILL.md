@@ -18,7 +18,9 @@ Take the first option that fully works: reuse the project's existing solution, t
 
 - Finish every requested behavior and affected consumer. Do not drop accepted scope, tests or approvals to make the change smaller.
 - Delete dead code and speculative options. Avoid wrappers, conversions, configuration and abstractions with no current need. Keep existing layers and data shapes.
-- Prefer explicit code and meaningful names over terse tricks. Split by responsibility, not line count.
+- Never nest ternaries, even in parentheses or JSX. Use a single ternary for a simple two-way choice. For multiple conditions, prefer if/else if, early returns or switch over tangled &&/|| chains.
+- Name functions for the action they perform or the question they answer. Include units in value names when ambiguous. Split by responsibility, not line count.
+- Before committing, simplify only code touched by the task. Preserve behavior and fix new violations of these rules even if the linter only warns.
 - Preserve validation, error handling, accessibility, security and hardware calibration. Moved code keeps its checks.
 - Fix a bug once in the shared cause, not in individual callers. Follow semantic references before exported changes.
 - Prefer the equally simple option that handles edge cases. Avoid unnecessary allocation, copying and repeated computation.
