@@ -17,9 +17,9 @@ export function isEnabled(branch: readonly unknown[]): boolean {
 	return true;
 }
 
-export function parseCommand(args: string): "on" | "off" | "status" | "invalid" {
+export function parseCommand(args: string): "on" | "off" | "status" | "doctor" | "invalid" {
 	const command = args.trim();
 	if (command === "") return "status";
-	if (command === "on" || command === "off" || command === "status") return command;
+	if (command === "on" || command === "off" || command === "status" || command === "doctor") return command;
 	return "invalid";
 }
