@@ -7,10 +7,8 @@ import { fileURLToPath } from "node:url";
 
 type Frame = { type: string; id?: string; success?: boolean; error?: string; method?: string; key?: string; text?: string; message?: string; data?: Record<string, unknown>; payload?: { id: string; status?: string; event?: { type: string } }; [key: string]: unknown };
 const root = fileURLToPath(new URL("../", import.meta.url));
-const omp = process.env.OMP_BIN ? resolve(process.env.OMP_BIN) : Bun.which("omp");
+const omp = process.env.OMP_BIN === undefined ? Bun.which("omp") : resolve(process.env.OMP_BIN);
 const superpowers = resolve(process.env.SUPERPOWERS_DIR ?? join(homedir(), ".omp/plugins/node_modules/@yarikmix/omp-superpowers"));
-const devHost = process.env.PONYTAIL_TEST_HOST === "dev";
-if (process.env.PONYTAIL_TEST_HOST && !devHost) throw new Error("Unknown PONYTAIL_TEST_HOST");
 const names = ["ponytail", "ponytail-review", "ponytail-audit", "ponytail-debt", "ponytail-help"];
 const temporary: string[] = [];
 const clients: Client[] = [];
@@ -91,11 +89,10 @@ class Client {
 
 type Profile = { home: string; cwd: string; agent: string; env: Record<string, string>; observations: string };
 async function run(profile: Profile, args: string[]) {
- if (!omp) throw new Error("OMP 19.8.4 not found; set absolute OMP_BIN");
+ if (!omp) throw new Error("OMP not found; set absolute OMP_BIN");
  const proc = Bun.spawn([omp, ...args], { cwd: profile.cwd, env: profile.env, stdout: "pipe", stderr: "pipe" });
  const [stdout, stderr, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
  if (exit !== 0) throw new Error(`${args.join(" ")}: exit ${exit}\n${stdout}\n${stderr}`);
- return stdout;
 }
 async function profile(withSuperpowers = false, withPackage = false, silentChild = false, defaultProfile = false) {
  const dir = await mkdtemp(join(tmpdir(), "ponytail-real-omp-")); temporary.push(dir);
@@ -105,11 +102,10 @@ async function profile(withSuperpowers = false, withPackage = false, silentChild
  const env: Record<string, string> = { HOME: home, PATH: `${dirname(omp ?? "/missing/omp")}:${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, PI_CONFIG_DIR: config, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), TMPDIR: dir, PONYTAIL_OBSERVATIONS: observations, NO_COLOR: "1", TERM: "dumb" };
  if (defaultProfile) for (const key of ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) delete env[key];
  const p = { home, cwd, agent, env, observations };
- expect((await run(p, ["--version"])).trim()).toBe(devHost ? "omp/19.8.6" : "omp/19.8.4");
  await writeFile(join(agent, "config.yml"), "offline: true\nmodelRoles:\n  default: ponytail-fixture/scripted\n  task: ponytail-fixture/scripted\n  slow: ponytail-fixture/scripted\nadvisor:\n  enabled: false\ntask:\n  prewalk: false\n  batch: true\n");
  if (withSuperpowers) {
   const manifest = JSON.parse(await readFile(join(superpowers, "package.json"), "utf8"));
-  expect(manifest.version).toBe(devHost ? "7.1.0-omp.4" : "7.1.0-omp.3");
+  expect(manifest.name).toBe("@yarikmix/omp-superpowers");
   await run(p, ["plugin", "link", superpowers]);
  }
  if (withPackage) {
@@ -132,7 +128,7 @@ export default function(api) { ponytail(new Proxy(api, { get(target, key) {
  return p;
 }
 async function launch(p: Profile, resume?: string, headless = false, noSession = false) {
- if (!omp) throw new Error("OMP 19.8.4 not found");
+ if (!omp) throw new Error("OMP not found; set absolute OMP_BIN");
  const c = new Client(Bun.spawn([omp, "--mode", "rpc", ...(headless ? ["--no-ui"] : []), ...(noSession ? ["--no-session"] : []), "--model", "ponytail-fixture/scripted", "-e", join(root, "tests/fixtures/observe.ts"), ...(resume ? ["--resume", resume] : [])], { cwd: p.cwd, env: p.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }), p);
  await c.wait(f => f.type === "ready"); await c.command("get_state");
  return c;

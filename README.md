@@ -1,6 +1,6 @@
 # @yarikmix/omp-ponytail
 
-Private native OMP package, version 5.4.0-omp.5. TypeScript runs directly; no build or runtime dependencies. Supported hosts: OMP 19.8.4 and omp-dev 19.8.6. The host API is imported as a TypeScript type only and is not installed by this package.
+Private native OMP package, version 5.4.0-omp.5. Ponytail targets the installed OMP. TypeScript runs directly; no build or runtime dependencies. The host API is imported as a TypeScript type only and is not installed by this package.
 
 Adapted from [DietrichGebert/ponytail v5.4.0](https://github.com/DietrichGebert/ponytail/tree/4b36f09c2754e7663f93afe1ee8b79b684e59356), exact SHA 4b36f09c2754e7663f93afe1ee8b79b684e59356, by DietrichGebert. Full upstream MIT is in LICENSE.
 
@@ -39,13 +39,13 @@ Do not connect the original Ponytail and this adaptation simultaneously: their s
 
 ## Superpowers compatibility and limits
 
-Designed for @yarikmix/omp-superpowers 7.1.0-omp.3 without depending on it. Ponytail simplifies implementation, never accepted requirements or SDD: all five roles, approvals, independent reviews, checks, output contracts and round limits remain in force. ponytail-review provides criteria to assigned task/final reviewers, not a replacement report template; scoped re-review does not widen its scope. receiving-code-review is not supplied.
+Ponytail works without `@yarikmix/omp-superpowers`. When used together, Ponytail simplifies implementation, never accepted requirements or SDD: all five roles, approvals, independent reviews, checks, output contracts and round limits remain in force. ponytail-review provides criteria to assigned task/final reviewers, not a replacement report template; scoped re-review does not widen its scope. receiving-code-review is not supplied.
 
 Reports remain in the current session and request read-only behavior even if arguments ask for fixes. This is not a security sandbox: tool permissions are unchanged, and no new agent is started. Explicit reports and mandatory reviews remain available with off. Host lifecycle is covered by the isolated real-CLI test below. Fresh-model behavioral acceptance remains a separate controller check: the local scripted transport proves delivery, not model judgment.
 
 ## Isolated host acceptance
 
-Requires exactly OMP 19.8.4 and the read-only installed source of `@yarikmix/omp-superpowers` 7.1.0-omp.3. Missing artifacts and version mismatches fail, never skip. With these versions on PATH and in the default installed-plugin location:
+The tests exercise the `omp` executable on `PATH` rather than checking version numbers. Only SDD scenarios need the installed `@yarikmix/omp-superpowers` package. Missing requirements, a wrong package name or failed behavior checks fail the test instead of skipping it. To run all scenarios with the default paths:
 
 ```sh
 bun test tests/omp.test.ts
