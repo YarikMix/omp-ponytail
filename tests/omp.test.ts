@@ -369,6 +369,7 @@ test("SDD installed Superpowers loads five unmodified roles through the real tas
   expect(request.context.systemPrompt.join("\n")).toContain(roleBody);
   if (["sdd-reviewer", "sdd-rereviewer"].includes(role)) {
    const tools = request.context.tools.map((tool: { name: string }) => tool.name);
+   expect(tools).not.toContain("eval");
    for (const name of ["write", "edit", "bash"]) expect(tools).not.toContain(name);
   }
  }
